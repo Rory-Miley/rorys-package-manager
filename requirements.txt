@@ -1,0 +1,10 @@
+# Rory's Package Manager (rpm) — Build & System Requirements
+# All Rust crate dependencies are managed automatically by Cargo via Cargo.toml / Cargo.lock.
+
+# Operating System
+macOS >= 12.0 (Apple Silicon arm64 or Intel x86_64)
+
+# Build Toolchain (required to compile from source via ./scripts/install-local.sh)
+rustc >= 1.85.0 (Rust 2024 Edition)
+cargo >= 1.85.0
+Xcode Command Line Tools (xcode-select --install)
