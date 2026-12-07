@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 pub const ENV_DEV: &str = "RPM_DEV";
 pub const ENV_DIR: &str = "RPM_DIR";
 
-/// Installed system-wide binary location.
+/// Installed system-wide binary and CLI tool prefix.
+pub const INSTALLED_PREFIX: &str = "/opt/rpm";
 pub const INSTALLED_BINARY_PATH: &str = "/opt/rpm/bin/rpm";
 
 /// Returns the command invocation string to display in user messages.
@@ -105,6 +106,65 @@ pub fn staging_dir() -> PathBuf {
     }
 }
 
+/// Root prefix where CLI tools (`package_type = "tool"`) and their dependencies are installed.
+/// - Dev mode: `<repo>/local`
+/// - Installed mode: `/opt/rpm`
+pub fn tool_prefix() -> PathBuf {
+    if is_dev_mode() {
+        if let Ok(dir) = std::env::var(ENV_DIR) {
+            PathBuf::from(dir).join("local")
+        } else {
+            PathBuf::from("local")
+        }
+    } else {
+        PathBuf::from(INSTALLED_PREFIX)
+    }
+}
+
+/// Absolute path to `tool_prefix()` (needed for Mach-O install_name rewriting and symlinks).
+pub fn tool_prefix_abs() -> PathBuf {
+    let p = tool_prefix();
+    if p.is_absolute() {
+        p
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p
+    }
+}
+
+pub fn tool_bin_dir() -> PathBuf {
+    tool_prefix().join("bin")
+}
+
+pub fn tool_sbin_dir() -> PathBuf {
+    tool_prefix().join("sbin")
+}
+
+pub fn tool_share_dir() -> PathBuf {
+    tool_prefix().join("share")
+}
+
+pub fn tool_pkg_dir() -> PathBuf {
+    tool_prefix().join("pkg")
+}
+
+pub fn tool_deps_dir() -> PathBuf {
+    tool_prefix().join("deps")
+}
+
+pub fn tool_opt_dir() -> PathBuf {
+    tool_prefix().join("opt")
+}
+
+pub fn tool_etc_dir() -> PathBuf {
+    tool_prefix().join("etc")
+}
+
+pub fn tool_var_dir() -> PathBuf {
+    tool_prefix().join("var")
+}
+
 /// Ensures that the recipe directory, cache parent directory, and staging directory exist.
 pub fn ensure_dirs() -> Result<(), String> {
     let r_dir = recipes_dir();
@@ -188,6 +248,15 @@ mod tests {
             staging_dir(),
             PathBuf::from("/Users/tester/Library/Caches/rpm/staging")
         );
+        assert_eq!(tool_prefix(), PathBuf::from("/opt/rpm"));
+        assert_eq!(tool_bin_dir(), PathBuf::from("/opt/rpm/bin"));
+        assert_eq!(tool_sbin_dir(), PathBuf::from("/opt/rpm/sbin"));
+        assert_eq!(tool_share_dir(), PathBuf::from("/opt/rpm/share"));
+        assert_eq!(tool_pkg_dir(), PathBuf::from("/opt/rpm/pkg"));
+        assert_eq!(tool_deps_dir(), PathBuf::from("/opt/rpm/deps"));
+        assert_eq!(tool_opt_dir(), PathBuf::from("/opt/rpm/opt"));
+        assert_eq!(tool_etc_dir(), PathBuf::from("/opt/rpm/etc"));
+        assert_eq!(tool_var_dir(), PathBuf::from("/opt/rpm/var"));
 
         unsafe {
             std::env::remove_var(ENV_DEV);
@@ -213,6 +282,19 @@ mod tests {
         assert_eq!(
             staging_dir(),
             PathBuf::from("/tmp/custom_rpm_dev/local/staging")
+        );
+        assert_eq!(tool_prefix(), PathBuf::from("/tmp/custom_rpm_dev/local"));
+        assert_eq!(
+            tool_prefix_abs(),
+            PathBuf::from("/tmp/custom_rpm_dev/local")
+        );
+        assert_eq!(
+            tool_deps_dir(),
+            PathBuf::from("/tmp/custom_rpm_dev/local/deps")
+        );
+        assert_eq!(
+            tool_pkg_dir(),
+            PathBuf::from("/tmp/custom_rpm_dev/local/pkg")
         );
 
         unsafe {

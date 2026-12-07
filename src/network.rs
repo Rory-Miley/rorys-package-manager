@@ -1,4 +1,5 @@
-use crate::recipe::{LivecheckConfig, Recipe, SourceConfig};
+use crate::formula;
+use crate::recipe::{LivecheckConfig, PackageType, Recipe, SourceConfig};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -99,7 +100,34 @@ pub fn resolve_recipe(recipe: &Recipe) -> Result<(String, String), String> {
             let info = fetch_homebrew_cask_info(cask)?;
             Ok((info.version, info.download_url))
         }
+        SourceConfig::HomebrewFormula { formula } => {
+            let (ver, url, _) = resolve_homebrew_formula_info(formula)?;
+            Ok((ver, url))
+        }
     }
+}
+
+/// Resolves a Homebrew formula's live version (`pkg_version`), host bottle URL, and SHA-256.
+pub fn resolve_homebrew_formula_info(
+    formula_name: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let rec = formula::fetch_homebrew_formula(formula_name)?;
+    let meta = rec.homebrew_formula.as_ref().ok_or_else(|| {
+        format!(
+            "Homebrew formula '{}' returned no formula metadata.",
+            formula_name
+        )
+    })?;
+    let macos_major = formula::detect_host_macos_major();
+    let arch = detect_mac_architecture();
+    let (_tag, bottle) = formula::select_bottle_for_host(meta, macos_major, arch)?;
+    let ver = formula::pkg_version(meta);
+    let sha = if bottle.sha256.is_empty() {
+        None
+    } else {
+        Some(bottle.sha256.clone())
+    };
+    Ok((ver, bottle.url.clone(), sha))
 }
 
 /// Resolves a recipe into its latest version, download URL, and expected SHA-256 hash.
@@ -109,6 +137,7 @@ pub fn resolve_recipe_info(recipe: &Recipe) -> Result<(String, String, Option<St
             let info = fetch_homebrew_cask_info(cask)?;
             Ok((info.version, info.download_url, info.sha256))
         }
+        SourceConfig::HomebrewFormula { formula } => resolve_homebrew_formula_info(formula),
         _ => {
             let (ver, url) = resolve_recipe(recipe)?;
             Ok((ver, url, recipe.sha256.clone()))
@@ -142,6 +171,10 @@ pub fn resolve_livecheck(livecheck: &LivecheckConfig, context: &str) -> Result<S
         LivecheckConfig::HomebrewCask { cask } => {
             let info = fetch_homebrew_cask_info(cask)?;
             Ok(info.version)
+        }
+        LivecheckConfig::HomebrewFormula { formula } => {
+            let (ver, _, _) = resolve_homebrew_formula_info(formula)?;
+            Ok(ver)
         }
     }
 }
@@ -528,10 +561,34 @@ pub fn download_file_with_hash(
 }
 
 /// Downloads a file within a tree layout with a specified indent and optional `TreeTranscript`.
+/// Automatically attaches `Authorization: Bearer QQ==` when fetching Homebrew GHCR bottle blobs.
 pub fn download_file_with_hash_in_tree(
     url: &str,
     destination_path: &Path,
     expected_sha256: Option<&str>,
+    indent: &'static str,
+    transcript: Option<&mut crate::progress::TreeTranscript>,
+) -> Result<(String, crate::progress::DownloadSummary), String> {
+    let extra: &[(&str, &str)] = if url.contains("ghcr.io/v2/homebrew/") {
+        &[("Authorization", "Bearer QQ==")]
+    } else {
+        &[]
+    };
+    download_file_with_headers_in_tree(
+        url,
+        destination_path,
+        expected_sha256,
+        extra,
+        indent,
+        transcript,
+    )
+}
+
+pub fn download_file_with_headers_in_tree(
+    url: &str,
+    destination_path: &Path,
+    expected_sha256: Option<&str>,
+    extra_headers: &[(&str, &str)],
     indent: &'static str,
     transcript: Option<&mut crate::progress::TreeTranscript>,
 ) -> Result<(String, crate::progress::DownloadSummary), String> {
@@ -545,9 +602,13 @@ pub fn download_file_with_hash_in_tree(
         .build()
         .map_err(|e| format!("Failed to create download client: {}", e))?;
 
-    let mut response = client
+    let mut req = client
         .get(url)
-        .header("User-Agent", "rorys-package-manager-cli")
+        .header("User-Agent", "rorys-package-manager-cli");
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    let mut response = req
         .send()
         .map_err(|e| format!("Download request failed: {}", e))?;
 
@@ -757,7 +818,7 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
     })
 }
 
-pub fn fetch_homebrew_cask_info(cask: &str) -> Result<HomebrewCaskInfo, String> {
+pub fn try_fetch_homebrew_cask_info(cask: &str) -> Result<Option<HomebrewCaskInfo>, String> {
     let clean_cask = cask.trim().to_lowercase();
     let url = format!("https://formulae.brew.sh/api/cask/{}.json", clean_cask);
     let client = build_client()?;
@@ -769,7 +830,7 @@ pub fn fetch_homebrew_cask_info(cask: &str) -> Result<HomebrewCaskInfo, String> 
         .map_err(|e| format!("Failed to request Homebrew Cask API: {}", e))?;
 
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(format!("Homebrew cask '{}' not found (404)", clean_cask));
+        return Ok(None);
     }
     if !response.status().is_success() {
         return Err(format!(
@@ -783,19 +844,19 @@ pub fn fetch_homebrew_cask_info(cask: &str) -> Result<HomebrewCaskInfo, String> 
         .json()
         .map_err(|e| format!("Failed to parse Homebrew Cask JSON for '{}': {}", clean_cask, e))?;
 
-    parse_cask_json_value(&val)
+    parse_cask_json_value(&val).map(Some)
 }
 
-pub fn fetch_raw_github_recipe(query: &str) -> Result<Option<String>, String> {
-    let clean = query.trim().to_lowercase();
-    let url = format!(
-        "https://raw.githubusercontent.com/rorymiley/rorys-package-manager/master/recipes/rpm/{}.toml",
-        clean
-    );
-    let client = build_client()?;
+pub fn fetch_homebrew_cask_info(cask: &str) -> Result<HomebrewCaskInfo, String> {
+    match try_fetch_homebrew_cask_info(cask)? {
+        Some(info) => Ok(info),
+        None => Err(format!("Homebrew cask '{}' not found (404)", cask.trim().to_lowercase())),
+    }
+}
 
+fn fetch_raw_github_url(client: &reqwest::blocking::Client, url: &str) -> Result<Option<String>, String> {
     let response = client
-        .get(&url)
+        .get(url)
         .header("User-Agent", "rorys-package-manager-cli")
         .send()
         .map_err(|e| format!("Network request failed: {}", e))?;
@@ -809,6 +870,47 @@ pub fn fetch_raw_github_recipe(query: &str) -> Result<Option<String>, String> {
 
     let body = response.text().map_err(|e| e.to_string())?;
     Ok(Some(body))
+}
+
+/// Fetches native RPM recipes from GitHub raw across `recipes/rpm/app/`, `recipes/rpm/tool/`,
+/// and legacy `recipes/rpm/`. Returns all matching `(PackageType, raw_toml)` entries.
+pub fn fetch_raw_github_recipes(
+    query: &str,
+    filter: Option<PackageType>,
+) -> Result<Vec<(PackageType, String)>, String> {
+    let clean = query.trim().to_lowercase();
+    let client = build_client()?;
+    let base = "https://raw.githubusercontent.com/Rory-Miley/rorys-package-manager/master/recipes/rpm";
+    let mut results = Vec::new();
+
+    if filter.map_or(true, |t| t == PackageType::App) {
+        let app_url = format!("{}/app/{}.toml", base, clean);
+        if let Some(body) = fetch_raw_github_url(&client, &app_url)? {
+            results.push((PackageType::App, body));
+        } else {
+            let legacy_url = format!("{}/{}.toml", base, clean);
+            if let Some(body) = fetch_raw_github_url(&client, &legacy_url)? {
+                results.push((PackageType::App, body));
+            }
+        }
+    }
+
+    if filter.map_or(true, |t| t == PackageType::Tool) {
+        let tool_url = format!("{}/tool/{}.toml", base, clean);
+        if let Some(body) = fetch_raw_github_url(&client, &tool_url)? {
+            results.push((PackageType::Tool, body));
+        }
+    }
+
+    Ok(results)
+}
+
+#[allow(dead_code)]
+pub fn fetch_raw_github_recipe(query: &str) -> Result<Option<String>, String> {
+    Ok(fetch_raw_github_recipes(query, None)?
+        .into_iter()
+        .next()
+        .map(|(_, body)| body))
 }
 
 #[cfg(test)]

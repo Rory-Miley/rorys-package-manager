@@ -6,28 +6,52 @@ use std::path::{Path, PathBuf};
 use crate::config::HomebrewTrack;
 use crate::paths;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageType {
+    #[default]
+    App,
+    Tool,
+}
+
+impl std::fmt::Display for PackageType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PackageType::App => write!(f, "app"),
+            PackageType::Tool => write!(f, "tool"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recipe {
     pub name: String,
     #[serde(default)]
+    pub package_type: PackageType,
+    #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default)]
     pub bundle_name: String,
     #[serde(default)]
     pub homepage: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
     #[serde(default = "default_quarantine_strip")]
     pub quarantine_strip: bool,
     #[serde(default)]
     pub sha256: Option<String>,
     #[serde(default, alias = "conflicts_with", alias = "conflicts", alias = "conflicting_apps")]
     pub conflicting_applications: Vec<String>,
-    pub source: SourceConfig,
-    pub livecheck: LivecheckConfig,
     #[serde(default)]
     pub origin: Option<String>,
     #[serde(default)]
     pub track: Option<String>,
+    pub source: SourceConfig,
+    pub livecheck: LivecheckConfig,
+    #[serde(default)]
+    pub homebrew_formula: Option<crate::formula::HomebrewFormulaMetadata>,
     #[serde(skip)]
     pub recipe_path: Option<PathBuf>,
 }
@@ -91,6 +115,9 @@ pub enum SourceConfig {
     HomebrewCask {
         cask: String,
     },
+    HomebrewFormula {
+        formula: String,
+    },
 }
 
 fn default_chromium_channel() -> String {
@@ -116,6 +143,9 @@ pub enum LivecheckConfig {
     HomebrewCask {
         cask: String,
     },
+    HomebrewFormula {
+        formula: String,
+    },
 }
 
 fn default_chromium_dash_channel() -> String {
@@ -123,12 +153,34 @@ fn default_chromium_dash_channel() -> String {
 }
 
 impl Recipe {
-    /// Checks if a given query matches this recipe's canonical name or any alias.
+    /// Checks if a given query matches this recipe's canonical name, alias, or Homebrew oldnames.
     pub fn matches(&self, query: &str) -> bool {
         if self.name.eq_ignore_ascii_case(query) {
             return true;
         }
-        self.aliases.iter().any(|a| a.eq_ignore_ascii_case(query))
+        if self.aliases.iter().any(|a| a.eq_ignore_ascii_case(query)) {
+            return true;
+        }
+        if let Some(ref meta) = self.homebrew_formula {
+            if meta.full_name.eq_ignore_ascii_case(query) {
+                return true;
+            }
+            if meta.oldnames.iter().any(|o| o.eq_ignore_ascii_case(query)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_tool(&self) -> bool {
+        self.package_type == PackageType::Tool
+    }
+
+    pub fn is_keg_only(&self) -> bool {
+        self.homebrew_formula
+            .as_ref()
+            .map(|f| f.keg_only)
+            .unwrap_or(false)
     }
 
     /// Helper to get bundle path under /Applications.
@@ -137,13 +189,22 @@ impl Recipe {
         PathBuf::from("/Applications").join(&self.bundle_name)
     }
 
-    /// Determines the origin and download track of this recipe (rpm native vs homebrew cask).
+    /// Determines the origin and download track of this recipe (rpm native vs homebrew cask/formula).
     pub fn origin(&self) -> RecipeOrigin {
+        let is_homebrew_source = matches!(
+            self.source,
+            SourceConfig::HomebrewCask { .. } | SourceConfig::HomebrewFormula { .. }
+        );
+        let is_homebrew_livecheck = matches!(
+            self.livecheck,
+            LivecheckConfig::HomebrewCask { .. } | LivecheckConfig::HomebrewFormula { .. }
+        );
+
         // 1. Check explicit origin / track in recipe manifest
         if let Some(ref orig) = self.origin {
             if orig.eq_ignore_ascii_case("homebrew") {
                 let trk = self.track.clone().unwrap_or_else(|| {
-                    if matches!(self.source, SourceConfig::HomebrewCask { .. }) {
+                    if is_homebrew_source {
                         "verified".to_string()
                     } else {
                         "upstream".to_string()
@@ -159,7 +220,7 @@ impl Recipe {
         if let Some(ref path) = self.recipe_path {
             if path.components().any(|c| c.as_os_str() == "homebrew") {
                 let trk = self.track.clone().unwrap_or_else(|| {
-                    if matches!(self.source, SourceConfig::HomebrewCask { .. }) {
+                    if is_homebrew_source {
                         "verified".to_string()
                     } else {
                         "upstream".to_string()
@@ -173,11 +234,9 @@ impl Recipe {
         }
 
         // 3. Fallback to source / livecheck inspection
-        if matches!(self.source, SourceConfig::HomebrewCask { .. })
-            || matches!(self.livecheck, LivecheckConfig::HomebrewCask { .. })
-        {
+        if is_homebrew_source || is_homebrew_livecheck {
             let trk = self.track.clone().unwrap_or_else(|| {
-                if matches!(self.source, SourceConfig::HomebrewCask { .. }) {
+                if is_homebrew_source {
                     "verified".to_string()
                 } else {
                     "upstream".to_string()
@@ -190,8 +249,12 @@ impl Recipe {
     }
 
     /// Checks if this recipe matches the requested Homebrew track.
-    /// Returns true for native recipes (track is ignored), or if the recipe's track matches `requested`.
+    /// Returns true for native recipes (track is ignored) or formulae (always verified),
+    /// or if the recipe's track matches `requested`.
     pub fn matches_homebrew_track(&self, requested: HomebrewTrack) -> bool {
+        if self.is_tool() {
+            return true;
+        }
         match (self.origin(), requested) {
             (RecipeOrigin::Homebrew { track }, HomebrewTrack::Upstream) => {
                 track.eq_ignore_ascii_case("upstream")
@@ -244,9 +307,15 @@ pub fn load_recipes_from_dir(dir: &Path) -> Result<Vec<Recipe>, String> {
         recipes.push(recipe);
     }
 
-    // Sort deterministically by canonical name and deduplicate (e.g. if alias symlinks exist)
-    recipes.sort_by(|a, b| a.name.cmp(&b.name));
-    recipes.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    // Sort deterministically by (canonical name, package_type) and deduplicate alias symlinks
+    // while keeping same-named App and Tool recipes distinct.
+    recipes.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.package_type.cmp(&b.package_type))
+    });
+    recipes.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name) && a.package_type == b.package_type);
     Ok(recipes)
 }
 
@@ -255,9 +324,33 @@ pub fn find_recipe<'a>(query: &str, recipes: &'a [Recipe]) -> Option<&'a Recipe>
     recipes.iter().find(|r| r.matches(query))
 }
 
-/// If the given recipe originated from Homebrew, removes its local recipe file from recipes/homebrew/cask/.
-/// Native recipes in recipes/rpm/ are never deleted. Returns true if a recipe file was removed.
-pub fn remove_cask_recipe(recipe: &Recipe) -> bool {
+/// Resolves a recipe matching `query` constrained to `pkg_type`.
+pub fn find_recipe_by_type<'a>(
+    query: &str,
+    recipes: &'a [Recipe],
+    pkg_type: PackageType,
+) -> Option<&'a Recipe> {
+    recipes
+        .iter()
+        .find(|r| r.package_type == pkg_type && r.matches(query))
+}
+
+/// Returns all recipes matching `query`, optionally filtered by `PackageType`.
+pub fn find_matching_recipes<'a>(
+    query: &str,
+    recipes: &'a [Recipe],
+    filter: Option<PackageType>,
+) -> Vec<&'a Recipe> {
+    recipes
+        .iter()
+        .filter(|r| filter.map_or(true, |t| r.package_type == t) && r.matches(query))
+        .collect()
+}
+
+/// If the given recipe originated from Homebrew, removes its local recipe file from
+/// `recipes/homebrew/cask/` or `recipes/homebrew/formula/`.
+/// Native recipes in `recipes/rpm/` are never deleted. Returns true if a recipe file was removed.
+pub fn remove_homebrew_recipe(recipe: &Recipe) -> bool {
     if matches!(recipe.origin(), RecipeOrigin::Homebrew { .. }) {
         if let Some(ref path) = recipe.recipe_path {
             if path.exists() && path.components().any(|c| c.as_os_str() == "homebrew") {
@@ -265,18 +358,27 @@ pub fn remove_cask_recipe(recipe: &Recipe) -> bool {
                 return true;
             }
         }
+        let sub = match recipe.package_type {
+            PackageType::App => "cask",
+            PackageType::Tool => "formula",
+        };
         for candidate in std::iter::once(&recipe.name).chain(recipe.aliases.iter()) {
-            let cask_path = paths::recipes_dir()
+            let hb_path = paths::recipes_dir()
                 .join("homebrew")
-                .join("cask")
+                .join(sub)
                 .join(format!("{}.toml", candidate.to_lowercase()));
-            if cask_path.exists() {
-                let _ = fs::remove_file(&cask_path);
+            if hb_path.exists() {
+                let _ = fs::remove_file(&hb_path);
                 return true;
             }
         }
     }
     false
+}
+
+/// Backwards-compatible alias for `remove_homebrew_recipe`.
+pub fn remove_cask_recipe(recipe: &Recipe) -> bool {
+    remove_homebrew_recipe(recipe)
 }
 
 #[cfg(test)]
@@ -580,6 +682,62 @@ mod tests {
         assert!(rpm_rec.matches_homebrew_track(HomebrewTrack::Default));
         assert!(rpm_rec.matches_homebrew_track(HomebrewTrack::Upstream));
         assert!(rpm_rec.matches_homebrew_track(HomebrewTrack::Request));
+    }
+
+    #[test]
+    fn test_same_name_app_and_tool_kept_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cask_dir = tmp.path().join("homebrew").join("cask");
+        let formula_dir = tmp.path().join("homebrew").join("formula");
+        fs::create_dir_all(&cask_dir).unwrap();
+        fs::create_dir_all(&formula_dir).unwrap();
+
+        fs::write(
+            cask_dir.join("emacs.toml"),
+            r#"
+                name = "emacs"
+                package_type = "app"
+                bundle_name = "Emacs.app"
+                origin = "homebrew"
+                track = "verified"
+                [source]
+                type = "homebrew_cask"
+                cask = "emacs"
+                [livecheck]
+                strategy = "homebrew_cask"
+                cask = "emacs"
+            "#,
+        )
+        .unwrap();
+
+        fs::write(
+            formula_dir.join("emacs.toml"),
+            r#"
+                name = "emacs"
+                package_type = "tool"
+                origin = "homebrew"
+                track = "verified"
+                [source]
+                type = "homebrew_formula"
+                formula = "emacs"
+                [livecheck]
+                strategy = "homebrew_formula"
+                formula = "emacs"
+            "#,
+        )
+        .unwrap();
+
+        let loaded = load_recipes_from_dir(tmp.path()).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(find_matching_recipes("emacs", &loaded, None).len(), 2);
+        assert_eq!(
+            find_matching_recipes("emacs", &loaded, Some(PackageType::App)).len(),
+            1
+        );
+        assert_eq!(
+            find_matching_recipes("emacs", &loaded, Some(PackageType::Tool)).len(),
+            1
+        );
     }
 }
 

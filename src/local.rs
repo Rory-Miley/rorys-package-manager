@@ -1,4 +1,6 @@
-use crate::recipe::{Recipe, SourceConfig};
+use crate::recipe::{PackageType, Recipe, SourceConfig};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -97,8 +99,30 @@ pub fn get_bundle_local_version(bundle_name: &str, is_snapshot: bool) -> Option<
     read_plist_key(&plist_path, "CFBundleVersion")
 }
 
-/// Helper extracting local version based on recipe configuration (e.g. snapshots).
+/// Helper extracting local version based on recipe configuration (app bundles or CLI tools).
 pub fn get_recipe_local_version(recipe: &Recipe) -> Option<String> {
+    if recipe.is_tool() {
+        let cache = crate::cache::load_cache_or_empty().ok()?;
+        let entry = cache.find_by_type(&recipe.name, PackageType::Tool)?;
+        if !entry.managed || entry.local_version.is_empty() || entry.local_version.eq_ignore_ascii_case("not installed") {
+            return None;
+        }
+        let prefix = crate::paths::tool_prefix_abs();
+        let root_exists = entry
+            .install_root
+            .as_ref()
+            .map(|r| prefix.join(r).exists())
+            .unwrap_or(false);
+        let files_exist = entry
+            .installed_files
+            .iter()
+            .any(|f| std::fs::symlink_metadata(prefix.join(f)).is_ok());
+        if root_exists || files_exist {
+            return Some(entry.local_version.clone());
+        }
+        return None;
+    }
+
     let clean_bundle = if recipe.bundle_name.ends_with(".app") {
         recipe.bundle_name.clone()
     } else {
@@ -192,8 +216,58 @@ pub fn request_quit(bundle_name: &str) -> Result<(), String> {
     }
 }
 
-/// Removes the Apple Gatekeeper quarantine flag from an app bundle path.
-/// Can be applied to a staged bundle before installation or in `/Applications`.
+struct TreeWriteGuard {
+    restores: Vec<(PathBuf, u32)>,
+}
+
+impl TreeWriteGuard {
+    fn grant_recursive(root: &Path) -> Self {
+        let mut restores = Vec::new();
+        Self::walk(root, &mut restores);
+        Self { restores }
+    }
+
+    fn walk(path: &Path, restores: &mut Vec<(PathBuf, u32)>) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let orig_mode = meta.permissions().mode();
+        if orig_mode & 0o200 == 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(orig_mode | 0o200);
+            if fs::set_permissions(path, perms).is_ok() {
+                restores.push((path.to_path_buf(), orig_mode));
+            }
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    Self::walk(&entry.path(), restores);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TreeWriteGuard {
+    fn drop(&mut self) {
+        // Restore children before parents
+        for (path, orig_mode) in self.restores.iter().rev() {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(*orig_mode);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+}
+
+/// Removes the Apple Gatekeeper quarantine flag from an app bundle or tool path.
+/// Temporarily grants owner write permission to read-only files (e.g. `0o444`/`0o555` in bottles)
+/// if `xattr -drs` initially encounters `Permission denied`, restoring modes afterwards.
 pub fn remove_quarantine(bundle_path: &Path) -> Result<(), String> {
     if !bundle_path.exists() {
         return Err(format!(
@@ -202,18 +276,31 @@ pub fn remove_quarantine(bundle_path: &Path) -> Result<(), String> {
         ));
     }
 
-    // xattr -dr com.apple.quarantine <bundle_path>
-    let status = Command::new("xattr")
-        .args(["-dr", "com.apple.quarantine", bundle_path.to_str().unwrap_or_default()])
-        .status()
+    let path_str = bundle_path.to_str().unwrap_or_default();
+    let out = Command::new("xattr")
+        .args(["-drs", "com.apple.quarantine", path_str])
+        .output()
         .map_err(|e| format!("Failed to execute xattr command: {}", e))?;
 
-    if status.success() {
+    if out.status.success() {
+        return Ok(());
+    }
+
+    // Retry with temporary owner write bits on read-only entries inside the tree
+    let _guard = TreeWriteGuard::grant_recursive(bundle_path);
+    let retry = Command::new("xattr")
+        .args(["-drs", "com.apple.quarantine", path_str])
+        .output()
+        .map_err(|e| format!("Failed to execute xattr command: {}", e))?;
+
+    if retry.status.success() {
         Ok(())
     } else {
+        let stderr = String::from_utf8_lossy(&retry.stderr);
         Err(format!(
-            "xattr command failed to strip quarantine from {}",
-            bundle_path.display()
+            "xattr command failed to strip quarantine from {}: {}",
+            bundle_path.display(),
+            stderr.trim()
         ))
     }
 }
@@ -332,5 +419,61 @@ mod tests {
         // Calling register on a non-existent directory should return an error
         let missing = tmp.path().join("Missing.app");
         assert!(register_app_with_system(&missing).is_err());
+    }
+
+    #[test]
+    fn test_remove_quarantine_readonly_files_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let lib_dir = tmp.path().join("lib");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let exe_path = bin_dir.join("tool");
+        let dylib_path = lib_dir.join("libfoo.1.dylib");
+        let link_path = lib_dir.join("libfoo.dylib");
+
+        fs::write(&exe_path, b"binary").unwrap();
+        fs::write(&dylib_path, b"dylib").unwrap();
+        std::os::unix::fs::symlink("libfoo.1.dylib", &link_path).unwrap();
+
+        // Stamp quarantine before locking permissions
+        for p in [&exe_path, &dylib_path] {
+            let status = Command::new("xattr")
+                .args([
+                    "-w",
+                    "com.apple.quarantine",
+                    "0081;00000000;Safari;",
+                    p.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        // Set read-only modes matching Homebrew bottles (0o555 and 0o444)
+        fs::set_permissions(&exe_path, PermissionsExt::from_mode(0o555)).unwrap();
+        fs::set_permissions(&dylib_path, PermissionsExt::from_mode(0o444)).unwrap();
+
+        remove_quarantine(tmp.path()).expect("remove_quarantine should handle read-only files");
+
+        // Quarantine attribute should be removed on both read-only files
+        for p in [&exe_path, &dylib_path] {
+            let check = Command::new("xattr")
+                .args(["-p", "com.apple.quarantine", p.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(!check.status.success(), "quarantine should be stripped");
+        }
+
+        // Original read-only permissions must be restored
+        assert_eq!(
+            fs::metadata(&exe_path).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::metadata(&dylib_path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
     }
 }

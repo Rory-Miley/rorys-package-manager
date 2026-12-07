@@ -1,12 +1,14 @@
 mod cache;
 mod cli;
 pub mod config;
+pub mod formula;
 mod installer;
 mod local;
 mod network;
 pub mod paths;
 pub mod progress;
 mod recipe;
+pub mod tool_installer;
 mod version;
 
 fn main() {

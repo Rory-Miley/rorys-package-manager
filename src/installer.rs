@@ -1,8 +1,10 @@
 use crate::cache::{self, CachedApp, UpdateCache};
+use crate::formula;
 use crate::local;
 use crate::network;
 use crate::progress::{InstallProgress, TreeTranscript, TREE_LAST_INDENT, TREE_TRUNK_INDENT};
-use crate::recipe::{self, Recipe, SourceConfig};
+use crate::recipe::{self, PackageType, Recipe, SourceConfig};
+use crate::tool_installer;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -46,10 +48,11 @@ pub fn format_tree_branch_header(
         branch, task.name, ver_display, origin
     )
 }
-/// Represents a single resolved application ready for the two-phase Download → Install tree pipeline.
+/// Represents a single resolved application or CLI tool ready for the two-phase Download → Install tree pipeline.
 #[derive(Clone, Debug)]
 pub struct BatchInstallTask {
     pub name: String,
+    pub package_type: PackageType,
     pub bundle_name: String,
     pub local_version: Option<String>,
     pub remote_version: String,
@@ -57,10 +60,38 @@ pub struct BatchInstallTask {
     pub expected_sha256: Option<String>,
     pub quarantine_strip: bool,
     pub origin_badge: String,
+    pub recipe: Option<Recipe>,
+    pub cellar: String,
+    pub is_requested: bool,
+    pub required_by: Vec<String>,
 }
 
-/// Upgrades all pending apps using the unified two-phase Download → Install tree pipeline.
-pub fn upgrade_pending(verbose: bool, clean: bool) -> Result<usize, String> {
+impl Default for BatchInstallTask {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            package_type: PackageType::App,
+            bundle_name: String::new(),
+            local_version: None,
+            remote_version: String::new(),
+            download_url: String::new(),
+            expected_sha256: None,
+            quarantine_strip: true,
+            origin_badge: String::new(),
+            recipe: None,
+            cellar: String::new(),
+            is_requested: true,
+            required_by: Vec::new(),
+        }
+    }
+}
+
+/// Upgrades all pending apps and CLI tools using the unified two-phase Download → Install tree pipeline.
+pub fn upgrade_pending(
+    verbose: bool,
+    clean: bool,
+    force_quarantine_strip: bool,
+) -> Result<usize, String> {
     let pending = apps_ready_to_upgrade().map_err(|e| {
         format!(
             "{}\nRun \x1b[1m{} update\x1b[0m first to refresh the cache.",
@@ -75,23 +106,123 @@ pub fn upgrade_pending(verbose: bool, clean: bool) -> Result<usize, String> {
 
     ensure_staging()?;
     let recipes = recipe::load_recipes().unwrap_or_default();
+    let current_cache = cache::load_cache_or_empty()?;
+    let macos_major = formula::detect_host_macos_major();
+    let arch = network::detect_mac_architecture();
 
     let mut tasks: Vec<BatchInstallTask> = Vec::new();
+    let mut seen_tool_names: Vec<String> = Vec::new();
 
     for app in &pending {
         if !app.managed {
             println!(
-                "  \x1b[33mSkipping unmanaged app\x1b[0m '{}'. Only rpm-managed apps can be upgraded.",
+                "  \x1b[33mSkipping unmanaged app\x1b[0m '{}'. Only rpm-managed packages can be upgraded.",
                 app.name
             );
             continue;
         }
 
-        let matching_recipe = recipe::find_recipe(&app.name, &recipes);
+        if app.package_type == PackageType::Tool {
+            let tool_recipe = match recipe::find_recipe_by_type(&app.name, &recipes, PackageType::Tool)
+                .cloned()
+                .or_else(|| formula::fetch_homebrew_formula(&app.name).ok())
+            {
+                Some(r) => {
+                    // Refresh stored formula metadata from upstream so bottle/deps are current
+                    let refreshed = formula::fetch_homebrew_formula(&r.name).unwrap_or(r);
+                    let _ = formula::save_formula_recipe(&refreshed);
+                    refreshed
+                }
+                None => {
+                    return Err(format!(
+                        "Could not resolve formula recipe for pending tool upgrade '{}'.",
+                        app.name
+                    ));
+                }
+            };
+
+            let graph = formula::resolve_dependency_graph(
+                &[tool_recipe],
+                macos_major,
+                arch,
+                |dep_name| {
+                    if let Some(local_r) =
+                        recipe::find_recipe_by_type(dep_name, &recipes, PackageType::Tool)
+                    {
+                        if let Ok(live) = formula::fetch_homebrew_formula(&local_r.name) {
+                            let _ = formula::save_formula_recipe(&live);
+                            return Ok(live);
+                        }
+                        return Ok(local_r.clone());
+                    }
+                    let fetched = formula::fetch_homebrew_formula(dep_name)?;
+                    let _ = formula::save_formula_recipe(&fetched);
+                    Ok(fetched)
+                },
+            )?;
+
+            for node in graph {
+                if seen_tool_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&node.recipe.name))
+                {
+                    continue;
+                }
+                let existing = current_cache.find_by_type(&node.recipe.name, PackageType::Tool);
+                let is_self = node.recipe.name.eq_ignore_ascii_case(&app.name);
+
+                // If dependency is already installed & managed at the right version, just ensure edge
+                if !is_self {
+                    if let Some(ex) = existing {
+                        if ex.managed && ex.local_version == node.pkg_version {
+                            let mut c = cache::load_cache_or_empty()?;
+                            for parent in &node.required_by {
+                                tool_installer::record_dependency_edge(&mut c, &node.recipe.name, parent);
+                            }
+                            let _ = cache::save_cache(&c);
+                            continue;
+                        }
+                    }
+                }
+
+                seen_tool_names.push(node.recipe.name.clone());
+                let mut tool_rec = node.recipe;
+                if force_quarantine_strip {
+                    tool_rec.quarantine_strip = true;
+                }
+                let q_strip = tool_rec.quarantine_strip;
+                tasks.push(BatchInstallTask {
+                    name: tool_rec.name.clone(),
+                    package_type: PackageType::Tool,
+                    bundle_name: String::new(),
+                    local_version: existing.filter(|e| e.managed).map(|e| e.local_version.clone()),
+                    remote_version: node.pkg_version,
+                    download_url: node.bottle_file.url,
+                    expected_sha256: if node.bottle_file.sha256.is_empty() {
+                        None
+                    } else {
+                        Some(node.bottle_file.sha256)
+                    },
+                    quarantine_strip: q_strip,
+                    origin_badge: format!(" {}", tool_rec.origin().colored_badge()),
+                    recipe: Some(tool_rec),
+                    cellar: node.bottle_file.cellar,
+                    is_requested: existing
+                        .map(|e| e.installed_on_request)
+                        .unwrap_or(is_self && app.installed_on_request),
+                    required_by: node.required_by,
+                });
+            }
+            continue;
+        }
+
+        let matching_recipe = recipe::find_recipe_by_type(&app.name, &recipes, PackageType::App)
+            .or_else(|| recipe::find_recipe(&app.name, &recipes));
         let bundle_name = matching_recipe
             .map(|r| r.bundle_name.clone())
             .unwrap_or_else(|| app.name.clone());
-        let quarantine_strip = matching_recipe.map(|r| r.quarantine_strip).unwrap_or(true);
+        let quarantine_strip =
+            matching_recipe.map(|r| r.quarantine_strip).unwrap_or(true) || force_quarantine_strip;
         let expected_sha256 = matching_recipe
             .and_then(|r| r.sha256.clone())
             .or_else(|| app.sha256.clone());
@@ -101,6 +232,7 @@ pub fn upgrade_pending(verbose: bool, clean: bool) -> Result<usize, String> {
 
         tasks.push(BatchInstallTask {
             name: app.name.clone(),
+            package_type: PackageType::App,
             bundle_name,
             local_version: Some(app.local_version.clone()),
             remote_version: app.remote_version.clone(),
@@ -108,6 +240,7 @@ pub fn upgrade_pending(verbose: bool, clean: bool) -> Result<usize, String> {
             expected_sha256,
             quarantine_strip,
             origin_badge,
+            ..Default::default()
         });
     }
 
@@ -115,7 +248,25 @@ pub fn upgrade_pending(verbose: bool, clean: bool) -> Result<usize, String> {
         return Ok(0);
     }
 
-    execute_batch_pipeline(&tasks, true, verbose, clean)
+    let count = execute_batch_pipeline(&tasks, true, verbose, clean)?;
+
+    // Post-upgrade orphan cleanup for tools
+    if let Ok(mut post_cache) = cache::load_cache_or_empty() {
+        let cleaned = tool_installer::cleanup_orphaned_dependencies_in_prefix(
+            &paths::tool_prefix_abs(),
+            &mut post_cache,
+            &paths::recipes_dir(),
+        );
+        if !cleaned.is_empty() {
+            let _ = cache::save_cache(&post_cache);
+            println!(
+                "  \x1b[90mAuto-removed unused dependencies: {}\x1b[0m",
+                cleaned.join(", ")
+            );
+        }
+    }
+
+    Ok(count)
 }
 
 /// Installs a batch of resolved recipes using the unified two-phase Download → Install tree pipeline.
@@ -177,6 +328,7 @@ pub fn install_recipes_batch(
 
         tasks.push(BatchInstallTask {
             name: recipe.name.clone(),
+            package_type: recipe.package_type,
             bundle_name: recipe.bundle_name.clone(),
             local_version: None,
             remote_version: remote_version.clone(),
@@ -184,6 +336,8 @@ pub fn install_recipes_batch(
             expected_sha256: effective_sha,
             quarantine_strip: recipe.quarantine_strip,
             origin_badge: format!(" {}", recipe.origin().colored_badge()),
+            recipe: Some(recipe.clone()),
+            ..Default::default()
         });
     }
 
@@ -193,7 +347,7 @@ pub fn install_recipes_batch(
 /// Core two-phase tree pipeline:
 /// 1. Downloads all packages in `tasks` under `==> Downloading N package(s)...`
 /// 2. Connects via `│` trunk into `==> Installing N package(s)...`
-/// 3. Extracts, validates, strips quarantine, and atomically swaps each bundle into `/Applications`.
+/// 3. Installs `.app` bundles into `/Applications` or CLI tools into `tool_prefix`.
 pub fn execute_batch_pipeline(
     tasks: &[BatchInstallTask],
     is_upgrade: bool,
@@ -206,10 +360,13 @@ pub fn execute_batch_pipeline(
 
     ensure_staging()?;
 
-    // Pre-flight unmanaged check for all tasks
+    // Pre-flight unmanaged check for all app tasks
     for task in tasks {
         if task.download_url.is_empty() {
             return Err(format!("No download URL provided for '{}'", task.name));
+        }
+        if task.package_type == PackageType::Tool {
+            continue;
         }
         let clean_bundle = if task.bundle_name.ends_with(".app") {
             task.bundle_name.clone()
@@ -307,28 +464,64 @@ pub fn execute_batch_pipeline(
 
             transcript.println(format_tree_branch_header(branch, task, is_upgrade, false));
 
-            match install_extracted_bundle_in_tree(
-                &archive_path,
-                &task.bundle_name,
-                task.quarantine_strip,
-                verbose,
-                bar_indent,
-                &mut transcript,
-            ) {
-                Ok(()) => {
+            let install_res = match task.package_type {
+                PackageType::App => install_extracted_bundle_in_tree(
+                    &archive_path,
+                    &task.bundle_name,
+                    task.quarantine_strip,
+                    verbose,
+                    bar_indent,
+                    &mut transcript,
+                )
+                .map(|()| {
                     local::set_bundle_rpm_version(&task.bundle_name, &task.remote_version);
                     if let Err(e) = mark_managed(
                         &task.name,
                         &task.remote_version,
                         &task.remote_version,
                         &task.download_url,
-                        Some(sha256_hash),
+                        Some(sha256_hash.clone()),
                     ) {
                         transcript.println(format!(
                             "{}\x1b[33mwarning:\x1b[0m installed but failed to update cache: {}",
                             bar_indent, e
                         ));
                     }
+                }),
+                PackageType::Tool => {
+                    let est = estimate_archive_uncompressed_size(&archive_path);
+                    let mut install_progress =
+                        InstallProgress::with_tree(est, bar_indent, Some(&mut transcript));
+                    let tool_rec = task.recipe.as_ref().ok_or_else(|| {
+                        format!("Missing recipe metadata for CLI tool '{}'", task.name)
+                    });
+                    let res = tool_rec.and_then(|rec| {
+                        tool_installer::install_tool_archive_to_system(
+                            &archive_path,
+                            rec,
+                            &task.remote_version,
+                            &task.cellar,
+                            &task.download_url,
+                            sha256_hash.clone(),
+                            task.is_requested,
+                            &task.required_by,
+                        )
+                    });
+                    match res {
+                        Ok(()) => {
+                            install_progress.finish(est);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            install_progress.clear();
+                            Err(e)
+                        }
+                    }
+                }
+            };
+
+            match install_res {
+                Ok(()) => {
                     completed_names.push(task.name.clone());
                 }
                 Err(e) => {
@@ -362,9 +555,14 @@ pub fn execute_batch_pipeline(
     Ok(completed_names.len())
 }
 
-/// Compatibility handler: Checks if any application conflicting with `recipe` is currently installed.
-/// Returns an error if an installed conflicting application is found.
+/// Compatibility handler: Checks if any application or tool conflicting with `recipe` is currently installed.
+/// Returns an error if an installed conflicting package is found.
 pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(), String> {
+    if recipe.is_tool() {
+        let cache = cache::load_cache_or_empty()?;
+        return tool_installer::check_tool_conflicts(recipe, recipes, &cache);
+    }
+
     // 1. Direct conflicts listed in this recipe's configuration
     for conflict in &recipe.conflicting_applications {
         if let Some(err) = check_one_conflict(recipe, conflict, recipes) {
@@ -374,14 +572,26 @@ pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(),
 
     // 2. Bidirectional conflicts: check if any already-installed recipe conflicts with this recipe
     for other in recipes {
-        if other.name.eq_ignore_ascii_case(&recipe.name) {
+        if other.name.eq_ignore_ascii_case(&recipe.name) && other.package_type == recipe.package_type {
             continue;
         }
         let conflicts_with_this = other
             .conflicting_applications
             .iter()
-            .any(|c| recipe.matches(c) || c.eq_ignore_ascii_case(&recipe.bundle_name));
+            .any(|c| recipe.matches(c) || (!recipe.bundle_name.is_empty() && c.eq_ignore_ascii_case(&recipe.bundle_name)));
         if conflicts_with_this {
+            if other.is_tool() {
+                if cache::was_managed_by_type(&other.name, PackageType::Tool) {
+                    return Err(format!(
+                        "Cannot install '{}' because conflicting tool '{}' is currently installed.\nTo resolve this, uninstall it first:\n  {} uninstall --tool {}",
+                        recipe.name,
+                        other.name,
+                        paths::runner_cmd(),
+                        other.name.to_lowercase()
+                    ));
+                }
+                continue;
+            }
             let other_installed =
                 local::get_recipe_local_version(other).is_some() || other.app_path().exists();
             if other_installed {
@@ -421,6 +631,18 @@ pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(),
 
 fn check_one_conflict(recipe: &Recipe, conflict: &str, recipes: &[Recipe]) -> Option<String> {
     if let Some(target_recipe) = recipe::find_recipe(conflict, recipes) {
+        if target_recipe.is_tool() {
+            if cache::was_managed_by_type(&target_recipe.name, PackageType::Tool) {
+                return Some(format!(
+                    "Cannot install '{}' because conflicting tool '{}' is currently installed.\nTo resolve this, uninstall it first:\n  {} uninstall --tool {}",
+                    recipe.name,
+                    target_recipe.name,
+                    paths::runner_cmd(),
+                    target_recipe.name.to_lowercase()
+                ));
+            }
+            return None;
+        }
         let is_installed = local::get_recipe_local_version(target_recipe).is_some()
             || target_recipe.app_path().exists();
         if is_installed {
@@ -1720,7 +1942,7 @@ fn install_app_bundle_atomic(
     }
 }
 
-/// Record that rpm owns this install in `local/cache.toml`.
+/// Record that rpm owns this app install in `local/cache.toml`.
 fn mark_managed(
     name: &str,
     local_version: &str,
@@ -1729,19 +1951,21 @@ fn mark_managed(
     sha256: Option<String>,
 ) -> Result<(), String> {
     let mut cache = cache::load_cache_or_empty()?;
-    let previous = cache.find(name).cloned();
+    let previous = cache.find_by_type(name, PackageType::App).cloned();
 
-    cache.upsert(CachedApp {
+    cache.upsert_by_type(CachedApp {
         name: previous
             .as_ref()
             .map(|a| a.name.clone())
             .unwrap_or_else(|| name.to_string()),
+        package_type: PackageType::App,
         local_version: local_version.to_string(),
         remote_version: remote_version.to_string(),
         download_url: download_url.to_string(),
         update_available: false,
         managed: true,
         sha256,
+        ..Default::default()
     });
     cache::save_cache(&cache)
 }
@@ -1754,19 +1978,22 @@ mod tests {
     fn make_test_recipe(name: &str, bundle: &str, conflicts: Vec<&str>) -> Recipe {
         Recipe {
             name: name.to_string(),
+            package_type: PackageType::App,
             aliases: vec![name.to_lowercase()],
             bundle_name: bundle.to_string(),
             homepage: None,
             description: None,
+            license: None,
             quarantine_strip: true,
             sha256: None,
             conflicting_applications: conflicts.into_iter().map(String::from).collect(),
+            origin: None,
+            track: None,
             source: SourceConfig::ChromiumSnapshot {
                 channel: "Mac_Arm".to_string(),
             },
             livecheck: LivecheckConfig::GithubLatestRelease,
-            origin: None,
-            track: None,
+            homebrew_formula: None,
             recipe_path: None,
         }
     }
@@ -1889,12 +2116,11 @@ mod tests {
         let task_rpm = BatchInstallTask {
             name: r_rpm.name.clone(),
             bundle_name: r_rpm.bundle_name.clone(),
-            local_version: None,
             remote_version: "135.0-1".to_string(),
             download_url: "https://example.com/lw.dmg".to_string(),
-            expected_sha256: None,
             quarantine_strip: true,
             origin_badge: format!(" {}", r_rpm.origin().colored_badge()),
+            ..Default::default()
         };
         let header_rpm = format_tree_branch_header("├─", &task_rpm, false, true);
         assert!(header_rpm.contains("├─"));
@@ -1911,9 +2137,9 @@ mod tests {
             local_version: Some("1.8.0".to_string()),
             remote_version: "1.8.2".to_string(),
             download_url: "https://example.com/hb.dmg".to_string(),
-            expected_sha256: None,
             quarantine_strip: true,
             origin_badge: format!(" {}", r_hb_up.origin().colored_badge()),
+            ..Default::default()
         };
         let upg_header = format_tree_branch_header("└─", &task_upg, true, true);
         assert!(upg_header.contains("└─"));

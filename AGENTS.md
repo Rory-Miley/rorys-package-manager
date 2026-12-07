@@ -19,12 +19,22 @@ When the user requests to **commit and push** (or wrap up a feature/release):
    - Read `Cargo.toml` for the current version (e.g. `0.4.3`).
    - Ask if the user wants to increment the version number in `Cargo.toml` (state the current version and propose next semver increment, e.g. `Current version is 0.4.3. Increment to 0.4.4?`).
    - Ask if the user wants to tag the release with that version (e.g. `git tag 0.4.4`).
+   - Whenever a commit/push includes a new version bump in `Cargo.toml`, ask if the user wants to build and publish the pre-compiled **Apple Silicon (`arm64`)** binary (`rpm-arm64-macos.tar.gz` + `.sha256`) to GitHub Releases.
    - Ask if the user wants to update `README.md` to align with the current status and feature set of the project.
 3. **Changelog & To-Do Maintenance**:
    - Ensure notable user-facing changes are documented under the corresponding version heading in [`CHANGELOG.md`](./CHANGELOG.md).
    - Once a task in [`TO_DO.md`](./TO_DO.md) is completed, **remove it completely from `TO_DO.md`** rather than leaving it checked off, since completed work is permanently recorded in `CHANGELOG.md`.
 4. **README Alignment**: If requested by the user, update `README.md` to reflect new commands, flags, or architecture.
 5. **Execute**: Stage changed files, commit, create the git tag if requested, and push to origin.
+6. **GitHub Release Binary Build & Upload (when confirmed on a versioned release)**:
+   - Build the Apple Silicon binary targeting macOS 12.0+:
+     `MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release` (or `--target aarch64-apple-darwin` if cross-compiling)
+   - Package and checksum:
+     `tar -czf rpm-arm64-macos.tar.gz -C target/release rpm`
+     `shasum -a 256 rpm-arm64-macos.tar.gz > rpm-arm64-macos.tar.gz.sha256`
+   - Publish to GitHub Releases:
+     `gh release create <version> rpm-arm64-macos.tar.gz rpm-arm64-macos.tar.gz.sha256 --title "v<version>" --notes-from-tag`
+   - Clean up temporary `rpm-arm64-macos.tar.gz` and `rpm-arm64-macos.tar.gz.sha256` from the workspace after uploading.
 
 ### CLI Output Philosophy: Minimalist by Default
 Command output must be clean, human-friendly, and pip-like by default (e.g., progress bars, checkmarks, `• App [version]`). Never add raw download URLs, hex checksum digests, staging paths, or intermediate extraction details to the standard output. All diagnostic, transport, and debugging information belongs strictly behind the `-v` / `--verbose` flag.
@@ -118,7 +128,7 @@ Certain applications cannot coexist safely on macOS (for example, stable `Chromi
 ### Index-Free On-Demand Resolution Waterfall (`rpm install <query>`)
 1. Checks local recipes in `recipes/rpm/*.toml` and `recipes/homebrew/cask/*.toml`.
 2. If found locally as a Homebrew recipe, checks if the user passed an explicit track override (`--upstream` or `--verified`). If the track differs, regenerates the recipe from Homebrew API.
-3. If not found locally, checks native GitHub raw repository: `raw.githubusercontent.com/rorymiley/rorys-package-manager/master/recipes/rpm/<query>.toml`. If 200 OK, saves to `recipes/rpm/<query>.toml` and proceeds.
+3. If not found locally, checks native GitHub raw repository: `raw.githubusercontent.com/Rory-Miley/rorys-package-manager/master/recipes/rpm/{app,tool}/<query>.toml`. If 200 OK, saves to `recipes/rpm/<type>/<query>.toml` and proceeds.
 4. If not found natively, checks Homebrew Cask public API: `formulae.brew.sh/api/cask/<query>.json`. If 200 OK, triggers the Dual-Track Homebrew Cask Importer and saves to `recipes/homebrew/cask/<cask>.toml`.
 5. If neither exists (both 404), aborts with a friendly error: `Package '<query>' not found in rpm recipes or Homebrew casks.`
 

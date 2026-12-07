@@ -5,13 +5,55 @@
 
 use crate::cache::{self, CachedApp, UpdateCache};
 use crate::config;
+use crate::formula;
 use crate::installer;
 use crate::local;
 use crate::network;
 use crate::paths;
-use crate::recipe;
+use crate::recipe::{self, PackageType};
+use crate::tool_installer;
 use crate::version::{self, VersionComparison};
 use std::io::Write;
+
+fn parse_package_type_flag(args: &[String]) -> Result<Option<PackageType>, String> {
+    let want_app = args.iter().any(|a| {
+        matches!(a.as_str(), "--app" | "-app" | "--cask" | "-cask")
+    });
+    let want_tool = args.iter().any(|a| {
+        matches!(a.as_str(), "--tool" | "-tool" | "--formula" | "-formula")
+    });
+    match (want_app, want_tool) {
+        (true, true) => Err("Cannot pass both --app and --tool flags together.".to_string()),
+        (true, false) => Ok(Some(PackageType::App)),
+        (false, true) => Ok(Some(PackageType::Tool)),
+        (false, false) => Ok(None),
+    }
+}
+
+fn parse_quarantine_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--no-quarantine" | "-no-quarantine" | "--strip-quarantine" | "-strip-quarantine"
+        )
+    })
+}
+
+fn format_disambiguation_error(cmd_sub: &str, query: &str) -> String {
+    format!(
+        "\x1b[31mError:\x1b[0m '{}' matches both an app (GUI cask) and a CLI tool (formula).\n\
+         Please specify which one you want:\n  \
+         {} {} --tool {}\n  \
+         {} {} --app {}",
+        query,
+        paths::runner_cmd(),
+        cmd_sub,
+        query,
+        paths::runner_cmd(),
+        cmd_sub,
+        query
+    )
+}
 
 /// Entry point from `main`. Returns a process exit code (0 = success).
 pub fn run(args: &[String]) -> i32 {
@@ -31,7 +73,8 @@ pub fn run(args: &[String]) -> i32 {
             let is_clean = args
                 .iter()
                 .any(|arg| arg == "-c" || arg == "--clean" || arg == "-clean");
-            cmd_upgrade(is_verbose, is_clean)
+            let force_quarantine_strip = parse_quarantine_flag(args);
+            cmd_upgrade(is_verbose, is_clean, force_quarantine_strip)
         }
         "install" => {
             let is_verbose = args
@@ -40,6 +83,14 @@ pub fn run(args: &[String]) -> i32 {
             let is_clean = args
                 .iter()
                 .any(|arg| arg == "-c" || arg == "--clean" || arg == "-clean");
+            let force_quarantine_strip = parse_quarantine_flag(args);
+            let type_filter = match parse_package_type_flag(args) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("\x1b[31mError:\x1b[0m {}", e);
+                    return 1;
+                }
+            };
             let track_override = if args
                 .iter()
                 .any(|arg| arg == "--upstream" || arg == "-upstream")
@@ -60,24 +111,41 @@ pub fn run(args: &[String]) -> i32 {
                 .collect();
             if apps.is_empty() {
                 eprintln!(
-                    "\x1b[31mUsage:\x1b[0m {} install [-v] [-c] [--upstream | --verified] <app>...",
+                    "\x1b[31mUsage:\x1b[0m {} install [-v] [-c] [--app | --tool] [--upstream | --verified] [--no-quarantine] <package>...",
                     paths::runner_cmd()
                 );
                 1
             } else {
-                cmd_install(&apps, is_verbose, is_clean, track_override)
+                cmd_install(
+                    &apps,
+                    is_verbose,
+                    is_clean,
+                    track_override,
+                    type_filter,
+                    force_quarantine_strip,
+                )
             }
         }
-        "uninstall" | "-uninstall" | "--uninstall" => match args.get(2) {
-            Some(app) => cmd_uninstall(app),
-            None => {
-                eprintln!(
-                    "\x1b[31mUsage:\x1b[0m {} uninstall <app>",
-                    paths::runner_cmd()
-                );
-                1
+        "uninstall" | "-uninstall" | "--uninstall" => {
+            let type_filter = match parse_package_type_flag(args) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("\x1b[31mError:\x1b[0m {}", e);
+                    return 1;
+                }
+            };
+            let target = args.iter().skip(2).find(|arg| !arg.starts_with('-'));
+            match target {
+                Some(pkg) => cmd_uninstall(pkg, type_filter),
+                None => {
+                    eprintln!(
+                        "\x1b[31mUsage:\x1b[0m {} uninstall [--app | --tool] <package>",
+                        paths::runner_cmd()
+                    );
+                    1
+                }
             }
-        },
+        }
         "cleanup" | "clean" | "autoclean" => {
             let is_verbose = args
                 .iter()
@@ -132,18 +200,20 @@ fn print_help() {
     };
 
     println!(
-        "\x1b[1mrorys-package-manager\x1b[0m (v{version}{mode_str}) — unsigned macOS app package manager
+        "\x1b[1mrorys-package-manager\x1b[0m (v{version}{mode_str}) — macOS app & CLI tool package manager
 
 \x1b[1mUsage:\x1b[0m
-  {cmd} <command> [app]
+  {cmd} <command> [package]
 
 \x1b[1mCommands:\x1b[0m
-  update [-v]            Check installed apps against upstream, evaluate versions, and write update cache
-  upgrade [-v] [-c]      Download, verify SHA-256, and install pending updates (from cache)
-  install [-v] [-c] [--upstream | --verified] <app>...
-                         Install one or more packages on-demand (-c for clean install)
-  uninstall <app>        Safely remove a managed app from /Applications
-  cleanup [app] [-v]     Remove cached downloads from staging (or for a specific app)
+  update [-v]            Check installed apps & tools against upstream, evaluate versions, and write update cache
+  upgrade [-v] [-c] [--no-quarantine]
+                         Download, verify SHA-256, and install pending updates (from cache)
+  install [-v] [-c] [--app | --tool] [--upstream | --verified] [--no-quarantine] <package>...
+                         Install one or more apps or CLI tools on-demand (-c for clean install)
+  uninstall [--app | --tool] <package>
+                         Safely remove a managed app or CLI tool (auto-cleans unused deps)
+  cleanup [pkg] [-v]     Remove cached downloads from staging (or for a specific package)
   list [-v]              List installed packages and their versions (use -v or -verbose for details)
   homebrew [-default | -upstream | -request]
                          View or set default download verification track for Homebrew casks
@@ -160,7 +230,8 @@ fn print_help() {
   {cmd} homebrew
   {cmd} homebrew -upstream
   {cmd} install vlc
-  {cmd} install qbt
+  {cmd} install jq
+  {cmd} install --tool emacs
   {cmd} install -c qbt
   {cmd} cleanup
   {cmd} cleanup librewolf
@@ -170,7 +241,12 @@ fn print_help() {
     );
 }
 
-fn print_recipe_entry(r: &recipe::Recipe, local_ver: &str, managed: bool) {
+fn print_recipe_entry(
+    r: &recipe::Recipe,
+    local_ver: &str,
+    managed: bool,
+    cache_entry: Option<&CachedApp>,
+) {
     let aliases_str = if r.aliases.is_empty() {
         String::new()
     } else {
@@ -191,14 +267,28 @@ fn print_recipe_entry(r: &recipe::Recipe, local_ver: &str, managed: bool) {
         " [unmanaged]"
     };
 
+    let type_badge = format!("[{}]", r.package_type);
+    let target_label = if r.is_tool() {
+        if r.is_keg_only() {
+            format!("pkg/{}/{} [keg-only]", r.name, local_ver)
+        } else if cache_entry.map(|c| c.is_library_dep).unwrap_or(false) {
+            format!("deps/{}/{}", r.name, local_ver)
+        } else {
+            format!("{}/bin", paths::tool_prefix().display())
+        }
+    } else {
+        r.bundle_name.clone()
+    };
+
     let origin_str = format!(" {}", r.origin().colored_badge());
 
     println!(
-        "  • \x1b[1m{}\x1b[0m {}{} — \x1b[36m{}\x1b[0m (Status: {}{}){}",
+        "  • \x1b[1m{}\x1b[0m {} {}{} — \x1b[36m{}\x1b[0m (Status: {}{}){}",
         r.name,
+        type_badge,
         ver_badge,
         aliases_str,
-        r.bundle_name,
+        target_label,
         if local_ver == "Not Installed" {
             "\x1b[90mNot Installed\x1b[0m"
         } else {
@@ -207,6 +297,19 @@ fn print_recipe_entry(r: &recipe::Recipe, local_ver: &str, managed: bool) {
         status_suffix,
         origin_str
     );
+    if let Some(entry) = cache_entry {
+        if r.is_tool() && !entry.required_by.is_empty() {
+            println!(
+                "    \x1b[90mRequired by: {}{}\x1b[0m",
+                entry.required_by.join(", "),
+                if !entry.installed_on_request {
+                    " (auto-installed dependency)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
     if let Some(desc) = &r.description {
         println!("    \x1b[90m{}\x1b[0m", desc);
     }
@@ -221,13 +324,15 @@ fn cmd_list(verbose: bool) -> i32 {
             return 1;
         }
     };
+    let current_cache = cache::load_cache_or_empty().unwrap_or_else(|_| UpdateCache::new(vec![]));
 
-    let installed_recipes: Vec<(&recipe::Recipe, String, bool)> = recipes
+    let installed_recipes: Vec<(&recipe::Recipe, String, bool, Option<&CachedApp>)> = recipes
         .iter()
         .filter_map(|r| {
             local::get_recipe_local_version(r).map(|ver| {
-                let managed = cache::was_managed(&r.name);
-                (r, ver, managed)
+                let entry = current_cache.find_by_type(&r.name, r.package_type);
+                let managed = entry.map(|e| e.managed).unwrap_or(false);
+                (r, ver, managed, entry)
             })
         })
         .collect();
@@ -235,7 +340,7 @@ fn cmd_list(verbose: bool) -> i32 {
     if installed_recipes.is_empty() {
         println!("\x1b[1;34m==>\x1b[0m No packages currently installed.");
         println!(
-            "    Run \x1b[1m{} install <app>\x1b[0m to install a package.",
+            "    Run \x1b[1m{} install <package>\x1b[0m to install an app or tool.",
             paths::runner_cmd()
         );
         return 0;
@@ -245,13 +350,20 @@ fn cmd_list(verbose: bool) -> i32 {
         "\x1b[1;34m==>\x1b[0m \x1b[1mInstalled Packages ({}):\x1b[0m",
         installed_recipes.len()
     );
-    for (r, local_ver, managed) in &installed_recipes {
+    for (r, local_ver, managed, entry) in &installed_recipes {
         if verbose {
-            print_recipe_entry(r, local_ver, *managed);
+            print_recipe_entry(r, local_ver, *managed, *entry);
         } else {
+            let dep_note = if r.is_tool()
+                && entry.map(|e| !e.installed_on_request).unwrap_or(false)
+            {
+                " \x1b[90m(dependency)\x1b[0m"
+            } else {
+                ""
+            };
             println!(
-                "  • \x1b[1m{}\x1b[0m [\x1b[32m{}\x1b[0m]",
-                r.name, local_ver
+                "  • \x1b[1m{}\x1b[0m [\x1b[32m{}\x1b[0m]{}",
+                r.name, local_ver, dep_note
             );
         }
     }
@@ -309,8 +421,8 @@ fn cmd_homebrew(args: &[String]) -> i32 {
 }
 
 /// `rpm upgrade` — read `local/cache.toml`, download + verify + install pending apps.
-fn cmd_upgrade(verbose: bool, clean: bool) -> i32 {
-    match installer::upgrade_pending(verbose, clean) {
+fn cmd_upgrade(verbose: bool, clean: bool, force_quarantine_strip: bool) -> i32 {
+    match installer::upgrade_pending(verbose, clean, force_quarantine_strip) {
         Ok(0) => {
             println!(
                 "\x1b[1;34m==>\x1b[0m Nothing to upgrade. Run \x1b[1m{} update\x1b[0m if you expect changes.",
@@ -350,6 +462,7 @@ fn prompt_user_for_track(app_name: &str) -> config::HomebrewTrack {
 fn generate_cask_recipe_toml(
     info: &network::HomebrewCaskInfo,
     track: config::HomebrewTrack,
+    quarantine_strip: bool,
 ) -> String {
     let clean_conflicts = info
         .conflicts
@@ -377,12 +490,13 @@ fn generate_cask_recipe_toml(
     match track {
         config::HomebrewTrack::Default | config::HomebrewTrack::Request => {
             format!(
-                "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"verified\"\n{}{}quarantine_strip = true\n{}\n[source]\ntype = \"homebrew_cask\"\ncask = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
+                "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"verified\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"homebrew_cask\"\ncask = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
                 info.name.replace('"', "\\\""),
                 info.token,
                 info.bundle_name,
                 homepage_line,
                 desc_line,
+                quarantine_strip,
                 conflicts_line,
                 info.token,
                 info.token
@@ -395,24 +509,26 @@ fn generate_cask_recipe_toml(
                 let owner = &caps[1];
                 let repo = &caps[2];
                 format!(
-                    "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = true\n{}\n[source]\ntype = \"github_release\"\nlocator = \"{}/{}\"\n\n[livecheck]\nstrategy = \"github_latest_release\"\n",
+                    "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"github_release\"\nlocator = \"{}/{}\"\n\n[livecheck]\nstrategy = \"github_latest_release\"\n",
                     info.name.replace('"', "\\\""),
                     info.token,
                     info.bundle_name,
                     homepage_line,
                     desc_line,
+                    quarantine_strip,
                     conflicts_line,
                     owner,
                     repo
                 )
             } else {
                 format!(
-                    "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = true\n{}\n[source]\ntype = \"direct_url\"\nurl_template = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
+                    "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"direct_url\"\nurl_template = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
                     info.name.replace('"', "\\\""),
                     info.token,
                     info.bundle_name,
                     homepage_line,
                     desc_line,
+                    quarantine_strip,
                     conflicts_line,
                     info.download_url,
                     info.token
@@ -422,17 +538,136 @@ fn generate_cask_recipe_toml(
     }
 }
 
-/// Resolves a single package query into a `Recipe` via local recipes, GitHub raw, or Homebrew Cask API.
+fn warn_upstream_unsupported_on_tool(name: &str, track_override: Option<config::HomebrewTrack>) {
+    if track_override == Some(config::HomebrewTrack::Upstream) {
+        eprintln!(
+            "\x1b[33mWarning:\x1b[0m --upstream is not supported on tools yet ('{}'). Using Homebrew verified bottle.",
+            name
+        );
+    }
+}
+
+/// Helper to finalize an on-demand Homebrew cask resolution (unmanaged check, track, save TOML).
+fn finalize_cask_resolution(
+    info: network::HomebrewCaskInfo,
+    verbose: bool,
+    track_override: Option<config::HomebrewTrack>,
+    force_quarantine_strip: bool,
+) -> Option<recipe::Recipe> {
+    if verbose {
+        println!(
+            "\x1b[1;34m==>\x1b[0m Found '{}' in Homebrew Cask catalog.",
+            info.name
+        );
+    }
+
+    let clean_bundle = if info.bundle_name.ends_with(".app") {
+        info.bundle_name.clone()
+    } else {
+        format!("{}.app", info.bundle_name)
+    };
+    let target = std::path::PathBuf::from(format!("/Applications/{}", clean_bundle));
+    if target.exists() && !cache::was_managed(&info.name) && !cache::was_managed(&clean_bundle) {
+        eprintln!(
+            "\x1b[31mError:\x1b[0m '{}' is already installed at /Applications/{} but is not managed by rpm.\n\
+             For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
+             To manage '{}' with rpm:\n  \
+             1. Uninstall or remove '/Applications/{}' (e.g. drag to Trash or run: rm -rf '/Applications/{}')\n  \
+             2. Reinstall via rpm: {} install {}",
+            info.name,
+            clean_bundle,
+            info.name,
+            clean_bundle,
+            clean_bundle,
+            paths::runner_cmd(),
+            info.token
+        );
+        return None;
+    }
+
+    if info.disabled {
+        if force_quarantine_strip {
+            println!(
+                "  \x1b[33mNotice:\x1b[0m Homebrew cask is disabled ({}: {}). rpm will strip quarantine.",
+                info.name,
+                info.disable_reason
+                    .as_deref()
+                    .unwrap_or("fails security check")
+            );
+        } else {
+            println!(
+                "  \x1b[33mNotice:\x1b[0m Homebrew cask is disabled ({}: {}). Pass --no-quarantine if macOS blocks launch.",
+                info.name,
+                info.disable_reason
+                    .as_deref()
+                    .unwrap_or("fails security check")
+            );
+        }
+    }
+
+    let effective_track = track_override.unwrap_or_else(|| {
+        let cfg = config::Config::load_or_default();
+        match cfg.homebrew.track {
+            config::HomebrewTrack::Request => prompt_user_for_track(&info.name),
+            other => other,
+        }
+    });
+
+    let toml_content = generate_cask_recipe_toml(&info, effective_track, force_quarantine_strip);
+    let cask_dir = paths::recipes_dir().join("homebrew").join("cask");
+    let _ = std::fs::create_dir_all(&cask_dir);
+    let recipe_path = cask_dir.join(format!("{}.toml", info.token));
+
+    if let Err(e) = std::fs::write(&recipe_path, &toml_content) {
+        eprintln!("\x1b[31mFailed to save generated recipe: {}\x1b[0m", e);
+        return None;
+    }
+
+    if verbose {
+        println!(
+            "  \x1b[32m✓\x1b[0m Generated recipe: {} [track: {}]",
+            recipe_path.display(),
+            effective_track.as_str()
+        );
+    }
+
+    match toml::from_str::<recipe::Recipe>(&toml_content) {
+        Ok(mut rec) => {
+            rec.recipe_path = Some(recipe_path);
+            Some(rec)
+        }
+        Err(e) => {
+            eprintln!("\x1b[31mFailed to parse generated recipe: {}\x1b[0m", e);
+            None
+        }
+    }
+}
+
+/// Resolves a single package query into a `Recipe` via local recipes, GitHub raw, or Homebrew APIs,
+/// enforcing `--app` / `--tool` disambiguation when a name exists as both.
 fn resolve_single_query(
     query: &str,
     recipes: &[recipe::Recipe],
     verbose: bool,
     track_override: Option<config::HomebrewTrack>,
+    type_filter: Option<PackageType>,
+    force_quarantine_strip: bool,
 ) -> Option<recipe::Recipe> {
     let mut switching_track = false;
     let mut target_cask_token: Option<String> = None;
 
-    let resolved_recipe = if let Some(r) = recipe::find_recipe(query, recipes) {
+    let local_matches = recipe::find_matching_recipes(query, recipes, type_filter);
+    if local_matches.len() > 1 {
+        eprintln!("{}", format_disambiguation_error("install", query));
+        return None;
+    }
+
+    if let Some(&r) = local_matches.first() {
+        if r.is_tool() {
+            warn_upstream_unsupported_on_tool(&r.name, track_override);
+            return Some(r.clone());
+        }
+
         let track_mismatch = match track_override {
             Some(req_track) => !r.matches_homebrew_track(req_track),
             None => false,
@@ -460,16 +695,9 @@ fn resolve_single_query(
                     r.name, track_name
                 );
             }
-            None
         } else {
-            Some(r.clone())
+            return Some(r.clone());
         }
-    } else {
-        None
-    };
-
-    if let Some(r) = resolved_recipe {
-        return Some(r);
     }
 
     if verbose && !switching_track {
@@ -480,12 +708,62 @@ fn resolve_single_query(
     }
 
     // 1. Check native GitHub raw (skip if switching track for known Homebrew cask)
-    let native_opt = if !switching_track {
-        match network::fetch_raw_github_recipe(query) {
-            Ok(opt) => opt,
+    if !switching_track {
+        match network::fetch_raw_github_recipes(query, type_filter) {
+            Ok(hits) if hits.len() > 1 => {
+                eprintln!("{}", format_disambiguation_error("install", query));
+                return None;
+            }
+            Ok(hits) if hits.len() == 1 => {
+                let (pkg_type, raw_toml) = &hits[0];
+                match toml::from_str::<recipe::Recipe>(raw_toml) {
+                    Ok(mut rec) => {
+                        if rec.is_tool() {
+                            warn_upstream_unsupported_on_tool(&rec.name, track_override);
+                        }
+                        let sub = match pkg_type {
+                            PackageType::App => "app",
+                            PackageType::Tool => "tool",
+                        };
+                        let dest_dir = paths::recipes_dir().join("rpm").join(sub);
+                        let _ = std::fs::create_dir_all(&dest_dir);
+                        let target_path = dest_dir.join(format!("{}.toml", query.to_lowercase()));
+                        if let Err(e) = std::fs::write(&target_path, raw_toml) {
+                            eprintln!("\x1b[31mFailed to save recipe: {}\x1b[0m", e);
+                            return None;
+                        }
+                        rec.recipe_path = Some(target_path);
+                        if verbose {
+                            println!("  \x1b[32m✓\x1b[0m Fetched native recipe: {}", rec.name);
+                        }
+                        return Some(rec);
+                    }
+                    Err(e) => {
+                        eprintln!("\x1b[31mFailed to parse remote recipe: {}\x1b[0m", e);
+                        return None;
+                    }
+                }
+            }
+            Ok(_) => {}
             Err(e) => {
                 if verbose {
                     eprintln!("    \x1b[90m(Native upstream check: {})\x1b[0m", e);
+                }
+            }
+        }
+    }
+
+    // 2. Check Homebrew Cask & Formula APIs according to `type_filter`
+    let lookup_token = target_cask_token.as_deref().unwrap_or(query);
+    let check_cask = type_filter.map_or(true, |t| t == PackageType::App);
+    let check_formula = !switching_track && type_filter.map_or(true, |t| t == PackageType::Tool);
+
+    let cask_res = if check_cask {
+        match network::try_fetch_homebrew_cask_info(lookup_token) {
+            Ok(opt) => opt,
+            Err(e) => {
+                if verbose {
+                    eprintln!("    \x1b[90m(Homebrew Cask API: {})\x1b[0m", e);
                 }
                 None
             }
@@ -494,121 +772,61 @@ fn resolve_single_query(
         None
     };
 
-    if let Some(raw_toml) = native_opt {
-        match toml::from_str::<recipe::Recipe>(&raw_toml) {
-            Ok(mut rec) => {
-                let dest_dir = paths::recipes_dir().join("rpm");
-                let _ = std::fs::create_dir_all(&dest_dir);
-                let target_path = dest_dir.join(format!("{}.toml", query.to_lowercase()));
-                if let Err(e) = std::fs::write(&target_path, &raw_toml) {
-                    eprintln!("\x1b[31mFailed to save recipe: {}\x1b[0m", e);
-                    return None;
-                }
-                rec.recipe_path = Some(target_path);
-                if verbose {
-                    println!("  \x1b[32m✓\x1b[0m Fetched native recipe: {}", rec.name);
-                }
-                Some(rec)
-            }
+    let formula_res = if check_formula {
+        match formula::try_fetch_homebrew_formula(lookup_token) {
+            Ok(opt) => opt,
             Err(e) => {
-                eprintln!("\x1b[31mFailed to parse remote recipe: {}\x1b[0m", e);
+                if verbose {
+                    eprintln!("    \x1b[90m(Homebrew Formula API: {})\x1b[0m", e);
+                }
                 None
             }
         }
     } else {
-        // 2. Check Homebrew Cask API
-        let lookup_token = target_cask_token.as_deref().unwrap_or(query);
-        match network::fetch_homebrew_cask_info(lookup_token) {
-            Ok(info) => {
-                if verbose {
-                    println!(
-                        "\x1b[1;34m==>\x1b[0m Found '{}' in Homebrew Cask catalog.",
-                        info.name
-                    );
-                }
+        None
+    };
 
-                // Pre-flight check: strict refusal if target exists and is unmanaged
-                let clean_bundle = if info.bundle_name.ends_with(".app") {
-                    info.bundle_name.clone()
-                } else {
-                    format!("{}.app", info.bundle_name)
-                };
-                let target = std::path::PathBuf::from(format!("/Applications/{}", clean_bundle));
-                if target.exists()
-                    && !cache::was_managed(&info.name)
-                    && !cache::was_managed(&clean_bundle)
-                {
-                    eprintln!(
-                        "\x1b[31mError:\x1b[0m '{}' is already installed at /Applications/{} but is not managed by rpm.\n\
-                         For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
-                         To manage '{}' with rpm:\n  \
-                         1. Uninstall or remove '/Applications/{}' (e.g. drag to Trash or run: rm -rf '/Applications/{}')\n  \
-                         2. Reinstall via rpm: {} install {}",
-                        info.name,
-                        clean_bundle,
-                        info.name,
-                        clean_bundle,
-                        clean_bundle,
-                        paths::runner_cmd(),
-                        info.token
-                    );
-                    return None;
-                }
-
-                if info.disabled {
-                    println!(
-                        "  \x1b[33mNotice:\x1b[0m Homebrew cask is disabled ({}: {}). rpm will strip quarantine.",
-                        info.name,
-                        info.disable_reason
-                            .as_deref()
-                            .unwrap_or("fails security check")
-                    );
-                }
-
-                let effective_track = track_override.unwrap_or_else(|| {
-                    let cfg = config::Config::load_or_default();
-                    match cfg.homebrew.track {
-                        config::HomebrewTrack::Request => prompt_user_for_track(&info.name),
-                        other => other,
-                    }
-                });
-
-                let toml_content = generate_cask_recipe_toml(&info, effective_track);
-                let cask_dir = paths::recipes_dir().join("homebrew").join("cask");
-                let _ = std::fs::create_dir_all(&cask_dir);
-                let recipe_path = cask_dir.join(format!("{}.toml", info.token));
-
-                if let Err(e) = std::fs::write(&recipe_path, &toml_content) {
-                    eprintln!("\x1b[31mFailed to save generated recipe: {}\x1b[0m", e);
-                    return None;
-                }
-
-                if verbose {
-                    println!(
-                        "  \x1b[32m✓\x1b[0m Generated recipe: {} [track: {}]",
-                        recipe_path.display(),
-                        effective_track.as_str()
-                    );
-                }
-
-                match toml::from_str::<recipe::Recipe>(&toml_content) {
-                    Ok(mut rec) => {
-                        rec.recipe_path = Some(recipe_path);
-                        Some(rec)
-                    }
-                    Err(e) => {
-                        eprintln!("\x1b[31mFailed to parse generated recipe: {}\x1b[0m", e);
-                        None
-                    }
-                }
+    match (cask_res, formula_res) {
+        (Some(_), Some(_)) => {
+            eprintln!("{}", format_disambiguation_error("install", query));
+            None
+        }
+        (Some(info), None) => {
+            finalize_cask_resolution(info, verbose, track_override, force_quarantine_strip)
+        }
+        (None, Some(mut rec)) => {
+            warn_upstream_unsupported_on_tool(&rec.name, track_override);
+            if force_quarantine_strip {
+                rec.quarantine_strip = true;
             }
-            Err(_) => {
-                eprintln!(
-                    "\x1b[31mError:\x1b[0m Package '{}' not found in rpm recipes or Homebrew casks.",
-                    query
+            if verbose {
+                println!(
+                    "\x1b[1;34m==>\x1b[0m Found '{}' in Homebrew Formula catalog.",
+                    rec.name
                 );
-                None
             }
+            match formula::save_formula_recipe(&rec) {
+                Ok(path) => {
+                    rec.recipe_path = Some(path);
+                    Some(rec)
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31mFailed to save formula recipe: {}\x1b[0m", e);
+                    None
+                }
+            }
+        }
+        (None, None) => {
+            let kind_str = match type_filter {
+                Some(PackageType::App) => "apps / Homebrew casks",
+                Some(PackageType::Tool) => "tools / Homebrew formulae",
+                None => "rpm recipes or Homebrew casks/formulae",
+            };
+            eprintln!(
+                "\x1b[31mError:\x1b[0m Package '{}' not found in {}.",
+                query, kind_str
+            );
+            None
         }
     }
 }
@@ -632,12 +850,15 @@ fn recipes_conflict_with_each_other(a: &recipe::Recipe, b: &recipe::Recipe) -> b
             .any(|tok| matches_recipe(a, tok))
 }
 
-/// `rpm install <app>...` — resolve one or more packages, download all in phase 1, then install all in phase 2.
+/// `rpm install <package>...` — resolve one or more apps/tools (with transitive runtime deps),
+/// download all in phase 1, then install all in phase 2.
 fn cmd_install(
     queries: &[&str],
     verbose: bool,
     clean: bool,
     track_override: Option<config::HomebrewTrack>,
+    type_filter: Option<PackageType>,
+    force_quarantine_strip: bool,
 ) -> i32 {
     let mut recipes = match recipe::load_recipes() {
         Ok(r) => r,
@@ -650,23 +871,28 @@ fn cmd_install(
     let mut resolved_list: Vec<recipe::Recipe> = Vec::new();
 
     for &query in queries {
-        let Some(rec) = resolve_single_query(query, &recipes, verbose, track_override) else {
+        let Some(rec) = resolve_single_query(
+            query,
+            &recipes,
+            verbose,
+            track_override,
+            type_filter,
+            force_quarantine_strip,
+        ) else {
             return 1;
         };
-        // Reload recipes if a new recipe was saved to disk
         if let Ok(updated) = recipe::load_recipes() {
             recipes = updated;
         }
-        // Avoid duplicate entries if user typed `rpm install vlc vlc`
-        if !resolved_list
-            .iter()
-            .any(|existing| existing.name.eq_ignore_ascii_case(&rec.name))
-        {
+        if !resolved_list.iter().any(|existing| {
+            existing.name.eq_ignore_ascii_case(&rec.name)
+                && existing.package_type == rec.package_type
+        }) {
             resolved_list.push(rec);
         }
     }
 
-    // Check conflicts against installed apps and between apps in the same batch
+    // Check conflicts against installed packages and between packages in the same batch
     for (i, rec) in resolved_list.iter().enumerate() {
         if let Err(e) = installer::check_conflicting_apps(rec, &recipes) {
             eprintln!("\x1b[31mConflict error:\x1b[0m {}", e);
@@ -683,9 +909,20 @@ fn cmd_install(
         }
     }
 
-    let mut batch: Vec<(recipe::Recipe, String, String)> = Vec::new();
+    let mut app_recipes: Vec<recipe::Recipe> = Vec::new();
+    let mut tool_roots: Vec<recipe::Recipe> = Vec::new();
+    for rec in resolved_list {
+        if rec.is_tool() {
+            tool_roots.push(rec);
+        } else {
+            app_recipes.push(rec);
+        }
+    }
 
-    for recipe in resolved_list {
+    let mut batch: Vec<installer::BatchInstallTask> = Vec::new();
+
+    // 1. Prepare App tasks
+    for recipe in app_recipes {
         let clean_bundle = if recipe.bundle_name.ends_with(".app") {
             recipe.bundle_name.clone()
         } else {
@@ -724,8 +961,8 @@ fn cmd_install(
             );
         }
 
-        let (remote_version, download_url) = match network::resolve_recipe(&recipe) {
-            Ok(pair) => pair,
+        let (remote_version, download_url, resolved_sha) = match network::resolve_recipe_info(&recipe) {
+            Ok(t) => t,
             Err(e) => {
                 eprintln!(
                     "\x1b[31mFailed to resolve release for {}: {}\x1b[0m",
@@ -754,15 +991,226 @@ fn cmd_install(
             );
         }
 
-        batch.push((recipe, remote_version, download_url));
+        batch.push(installer::BatchInstallTask {
+            name: recipe.name.clone(),
+            package_type: PackageType::App,
+            bundle_name: recipe.bundle_name.clone(),
+            local_version: None,
+            remote_version,
+            download_url,
+            expected_sha256: recipe.sha256.clone().or(resolved_sha),
+            quarantine_strip: recipe.quarantine_strip || force_quarantine_strip,
+            origin_badge: format!(" {}", recipe.origin().colored_badge()),
+            recipe: Some(recipe),
+            ..Default::default()
+        });
+    }
+
+    // 2. Prepare Tool tasks + transitive runtime dependencies
+    let mut tool_post_notices: Vec<(String, Option<String>, bool)> = Vec::new();
+    let mut installed_tool_names: Vec<String> = Vec::new();
+    if !tool_roots.is_empty() {
+        let macos_major = formula::detect_host_macos_major();
+        let arch = network::detect_mac_architecture();
+
+        // Refresh root tool recipes from upstream to ensure latest bottle metadata
+        let mut live_roots: Vec<recipe::Recipe> = Vec::with_capacity(tool_roots.len());
+        for root in tool_roots {
+            if let recipe::SourceConfig::HomebrewFormula { ref formula } = root.source {
+                match formula::fetch_homebrew_formula(formula) {
+                    Ok(mut live) => {
+                        if let Ok(p) = formula::save_formula_recipe(&live) {
+                            live.recipe_path = Some(p);
+                        }
+                        live_roots.push(live);
+                    }
+                    Err(e) => {
+                        if verbose {
+                            eprintln!("    \x1b[90m(Using cached formula {}: {})\x1b[0m", root.name, e);
+                        }
+                        live_roots.push(root);
+                    }
+                }
+            } else {
+                live_roots.push(root);
+            }
+        }
+
+        let graph = match formula::resolve_dependency_graph(
+            &live_roots,
+            macos_major,
+            arch,
+            |dep_name| {
+                if let Some(local_r) =
+                    recipe::find_recipe_by_type(dep_name, &recipes, PackageType::Tool)
+                {
+                    if let Ok(mut live) = formula::fetch_homebrew_formula(&local_r.name) {
+                        if let Ok(p) = formula::save_formula_recipe(&live) {
+                            live.recipe_path = Some(p);
+                        }
+                        return Ok(live);
+                    }
+                    return Ok(local_r.clone());
+                }
+                let mut fetched = formula::fetch_homebrew_formula(dep_name)?;
+                if let Ok(p) = formula::save_formula_recipe(&fetched) {
+                    fetched.recipe_path = Some(p);
+                }
+                Ok(fetched)
+            },
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("\x1b[31mError:\x1b[0m {}", e);
+                return 1;
+            }
+        };
+
+        if let Ok(updated) = recipe::load_recipes() {
+            recipes = updated;
+        }
+        let mut current_cache = match cache::load_cache_or_empty() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("\x1b[31mFailed to load cache: {}\x1b[0m", e);
+                return 1;
+            }
+        };
+
+        for node in &graph {
+            if let Err(e) = installer::check_conflicting_apps(&node.recipe, &recipes) {
+                eprintln!("\x1b[31mConflict error:\x1b[0m {}", e);
+                return 1;
+            }
+        }
+
+        let mut cache_dirty = false;
+        for node in graph {
+            let local_version = local::get_recipe_local_version(&node.recipe)
+                .unwrap_or_else(|| "Not Installed".to_string());
+            let is_managed = cache::was_managed_by_type(&node.recipe.name, PackageType::Tool);
+            let comparison = version::compare(&local_version, &node.pkg_version);
+
+            if comparison == VersionComparison::UpToDate && is_managed && !clean {
+                for parent in &node.required_by {
+                    tool_installer::record_dependency_edge(
+                        &mut current_cache,
+                        &node.recipe.name,
+                        parent,
+                    );
+                    cache_dirty = true;
+                }
+                if node.requested {
+                    if tool_installer::promote_dependency(&mut current_cache, &node.recipe.name) {
+                        cache_dirty = true;
+                        println!(
+                            "\x1b[1;34m==>\x1b[0m {} [{}] {} promoted from dependency to user-installed.",
+                            node.recipe.name,
+                            local_version,
+                            node.recipe.origin().colored_badge()
+                        );
+                    } else {
+                        println!(
+                            "\x1b[1;34m==>\x1b[0m {} [{}] {} is already installed and current.",
+                            node.recipe.name,
+                            local_version,
+                            node.recipe.origin().colored_badge()
+                        );
+                    }
+                }
+                continue;
+            }
+
+            if node.requested {
+                installed_tool_names.push(node.recipe.name.clone());
+                if let Some(ref meta) = node.recipe.homebrew_formula {
+                    let missing_post_steps =
+                        meta.post_install_defined && meta.post_install_steps.is_empty();
+                    if meta.caveats.is_some() || missing_post_steps {
+                        tool_post_notices.push((
+                            node.recipe.name.clone(),
+                            meta.caveats.clone(),
+                            missing_post_steps,
+                        ));
+                    }
+                }
+            }
+
+            let mut tool_rec = node.recipe;
+            if force_quarantine_strip {
+                tool_rec.quarantine_strip = true;
+            }
+            let q_strip = tool_rec.quarantine_strip;
+            batch.push(installer::BatchInstallTask {
+                name: tool_rec.name.clone(),
+                package_type: PackageType::Tool,
+                bundle_name: String::new(),
+                local_version: None,
+                remote_version: node.pkg_version,
+                download_url: node.bottle_file.url,
+                expected_sha256: if node.bottle_file.sha256.is_empty() {
+                    None
+                } else {
+                    Some(node.bottle_file.sha256)
+                },
+                quarantine_strip: q_strip,
+                origin_badge: format!(" {}", tool_rec.origin().colored_badge()),
+                recipe: Some(tool_rec),
+                cellar: node.bottle_file.cellar,
+                is_requested: node.requested,
+                required_by: node.required_by,
+            });
+        }
+
+        if cache_dirty {
+            if let Err(e) = cache::save_cache(&current_cache) {
+                eprintln!("\x1b[31mFailed to update cache: {}\x1b[0m", e);
+                return 1;
+            }
+        }
     }
 
     if batch.is_empty() {
         return 0;
     }
 
-    match installer::install_recipes_batch(&batch, verbose, clean) {
-        Ok(_) => 0,
+    match installer::execute_batch_pipeline(&batch, false, verbose, clean) {
+        Ok(_) => {
+            for (pkg_name, caveats_opt, missing_post_steps) in tool_post_notices {
+                if let Some(caveats) = caveats_opt {
+                    println!("\n\x1b[1;34m==>\x1b[0m \x1b[1mCaveats ({}):\x1b[0m", pkg_name);
+                    for line in caveats.lines() {
+                        println!("    {}", line);
+                    }
+                }
+                if missing_post_steps {
+                    println!(
+                        "\x1b[33mNotice:\x1b[0m '{}' defines a Ruby post_install hook without declarative post_install_steps.",
+                        pkg_name
+                    );
+                }
+            }
+            if !installed_tool_names.is_empty() {
+                if let Ok(updated_cache) = cache::load_cache_or_empty() {
+                    let mut exposed_execs: Vec<String> = Vec::new();
+                    for name in &installed_tool_names {
+                        if let Some(entry) = updated_cache.find_by_type(name, PackageType::Tool) {
+                            exposed_execs.extend(entry.installed_files.iter().cloned());
+                        }
+                    }
+                    let path_env = std::env::var("PATH").unwrap_or_default();
+                    if let Some(hint) = format_tool_path_hint(
+                        paths::is_dev_mode(),
+                        &paths::tool_prefix(),
+                        &exposed_execs,
+                        &path_env,
+                    ) {
+                        println!("\n{}", hint);
+                    }
+                }
+            }
+            0
+        }
         Err(e) => {
             eprintln!("\x1b[31minstall failed:\x1b[0m {}", e);
             1
@@ -781,18 +1229,80 @@ fn cmd_cleanup(app_query: Option<&str>, verbose: bool) -> i32 {
     }
 }
 
-/// `rpm uninstall <app>` — remove managed app from /Applications and cache.
-fn cmd_uninstall(query: &str) -> i32 {
+/// `rpm uninstall [--app | --tool] <package>` — safely remove a managed app or CLI tool.
+fn cmd_uninstall(query: &str, type_filter: Option<PackageType>) -> i32 {
     let recipes = recipe::load_recipes().unwrap_or_default();
-    let name = recipe::find_recipe(query, &recipes)
-        .map(|r| r.name.clone())
-        .unwrap_or_else(|| query.to_string());
+    let current_cache = cache::load_cache_or_empty().unwrap_or_else(|_| UpdateCache::new(vec![]));
 
-    match installer::uninstall_app(&name) {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+    // Determine whether query matches managed App, managed Tool, or both
+    let app_match = if type_filter.map_or(true, |t| t == PackageType::App) {
+        recipe::find_recipe_by_type(query, &recipes, PackageType::App)
+            .map(|r| r.name.clone())
+            .filter(|n| cache::was_managed_by_type(n, PackageType::App))
+            .or_else(|| {
+                current_cache
+                    .find_by_type(query, PackageType::App)
+                    .filter(|a| a.managed)
+                    .map(|a| a.name.clone())
+            })
+    } else {
+        None
+    };
+
+    let tool_match = if type_filter.map_or(true, |t| t == PackageType::Tool) {
+        recipe::find_recipe_by_type(query, &recipes, PackageType::Tool)
+            .map(|r| r.name.clone())
+            .filter(|n| cache::was_managed_by_type(n, PackageType::Tool))
+            .or_else(|| {
+                current_cache
+                    .find_by_type(query, PackageType::Tool)
+                    .filter(|a| a.managed)
+                    .map(|a| a.name.clone())
+            })
+    } else {
+        None
+    };
+
+    match (app_match, tool_match) {
+        (Some(_), Some(_)) => {
+            eprintln!("{}", format_disambiguation_error("uninstall", query));
             1
+        }
+        (None, Some(tool_name)) => match tool_installer::uninstall_tool(&tool_name) {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+                1
+            }
+        },
+        (Some(app_name), None) => match installer::uninstall_app(&app_name) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+                1
+            }
+        },
+        (None, None) => {
+            if type_filter == Some(PackageType::Tool) {
+                match tool_installer::uninstall_tool(query) {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+                        1
+                    }
+                }
+            } else {
+                let fallback_name = recipe::find_recipe(query, &recipes)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| query.to_string());
+                match installer::uninstall_app(&fallback_name) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+                        1
+                    }
+                }
+            }
         }
     }
 }
@@ -834,6 +1344,7 @@ fn cmd_update(verbose: bool) -> i32 {
         installed_recipes.len()
     );
 
+    let previous_cache = cache::load_cache_or_empty().ok();
     let mut cached_apps: Vec<CachedApp> = Vec::new();
     let mut had_errors = false;
     let total = installed_recipes.len();
@@ -847,14 +1358,18 @@ fn cmd_update(verbose: bool) -> i32 {
             "  \x1b[38;2;90;90;90m│\x1b[0m  "
         };
 
-        let managed = cache::was_managed(&recipe.name);
+        let prev_entry = previous_cache
+            .as_ref()
+            .and_then(|c| c.find_by_type(&recipe.name, recipe.package_type));
+        let managed = prev_entry.map(|e| e.managed).unwrap_or(false);
         let origin_badge = recipe.origin().colored_badge();
 
         match network::resolve_recipe_info(recipe) {
             Ok((remote_version, download_url, sha256)) => {
                 // If local_version was read without -X (e.g. "156.0.1"), but this app is managed
                 // and remote_version has a revision suffix matching base local_version (e.g. "156.0.1-1"):
-                let effective_local = if managed
+                let effective_local = if !recipe.is_tool()
+                    && managed
                     && (remote_version.starts_with(&format!("{}-", local_version))
                         || remote_version.starts_with(&format!("{}_", local_version)))
                 {
@@ -966,15 +1481,16 @@ fn cmd_update(verbose: bool) -> i32 {
                     }
                 }
 
-                cached_apps.push(CachedApp {
-                    name: recipe.name.clone(),
-                    local_version: effective_local,
+                cached_apps.push(build_updated_cache_entry(
+                    recipe,
+                    effective_local,
                     remote_version,
                     download_url,
                     update_available,
                     managed,
                     sha256,
-                });
+                    prev_entry,
+                ));
             }
             Err(e) => {
                 println!(
@@ -982,19 +1498,36 @@ fn cmd_update(verbose: bool) -> i32 {
                     branch, recipe.name, origin_badge
                 );
                 println!("{}\x1b[31mError ({})\x1b[0m", detail_indent, e);
+                if let Some(prev) = prev_entry {
+                    cached_apps.push(prev.clone());
+                }
                 had_errors = true;
             }
         }
     }
 
-    // Preserve any legacy managed entries from cache that are still installed but aren't in recipes
-    if let Ok(previous) = cache::load_cache_or_empty() {
+    // Preserve any legacy managed entries from cache that are still installed on disk
+    if let Some(previous) = previous_cache {
+        let tool_prefix = paths::tool_prefix_abs();
         for app in previous.apps {
+            let still_present = match app.package_type {
+                PackageType::App => local::get_local_version(&app.name).is_some(),
+                PackageType::Tool => {
+                    app.install_root
+                        .as_ref()
+                        .map(|r| tool_prefix.join(r).exists())
+                        .unwrap_or(false)
+                        || app
+                            .installed_files
+                            .iter()
+                            .any(|f| std::fs::symlink_metadata(tool_prefix.join(f)).is_ok())
+                }
+            };
             if app.managed
-                && local::get_local_version(&app.name).is_some()
-                && !cached_apps
-                    .iter()
-                    .any(|a| a.name.eq_ignore_ascii_case(&app.name))
+                && still_present
+                && !cached_apps.iter().any(|a| {
+                    a.name.eq_ignore_ascii_case(&app.name) && a.package_type == app.package_type
+                })
             {
                 cached_apps.push(app);
             }
@@ -1036,9 +1569,285 @@ fn cmd_update(verbose: bool) -> i32 {
     if had_errors { 1 } else { 0 }
 }
 
+/// Formats a helpful notice when newly installed CLI tools live outside `$PATH`
+/// (always in Dev Mode under `./local/`, or in Installed Mode if `/opt/rpm/bin`/`sbin` is missing from `$PATH`).
+fn format_tool_path_hint(
+    is_dev: bool,
+    prefix: &std::path::Path,
+    exposed_files: &[String],
+    current_path_env: &str,
+) -> Option<String> {
+    let execs: Vec<&str> = exposed_files
+        .iter()
+        .map(String::as_str)
+        .filter(|rel| rel.starts_with("bin/") || rel.starts_with("sbin/"))
+        .collect();
+
+    if execs.is_empty() {
+        return None;
+    }
+
+    let prefix_display = if prefix == std::path::Path::new("local") {
+        "./local".to_string()
+    } else {
+        prefix.display().to_string()
+    };
+
+    if is_dev {
+        let examples: Vec<String> = execs
+            .iter()
+            .take(5)
+            .map(|rel| format!("{}/{}", prefix_display, rel))
+            .collect();
+        let more = if execs.len() > 5 {
+            format!(" (+{} more)", execs.len() - 5)
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "\x1b[33mNotice:\x1b[0m Installed via dev mode under {} (not in $PATH).\n    \
+             Run directly with: {}{}",
+            prefix_display,
+            examples.join(", "),
+            more
+        ));
+    }
+
+    let mut missing_dirs: Vec<String> = Vec::new();
+    let path_entries: Vec<&str> = current_path_env.split(':').collect();
+    for sub in ["bin", "sbin"] {
+        if execs.iter().any(|rel| rel.starts_with(&format!("{}/", sub))) {
+            let dir = prefix.join(sub).to_string_lossy().to_string();
+            if !path_entries.iter().any(|p| *p == dir) {
+                missing_dirs.push(dir);
+            }
+        }
+    }
+
+    if missing_dirs.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "\x1b[33mNotice:\x1b[0m {} is not in your current $PATH.\n    \
+             Open a new terminal window (or run: export PATH=\"{}:$PATH\") to invoke directly.",
+            missing_dirs.join(" and "),
+            missing_dirs.join(":")
+        ))
+    }
+}
+
+/// Constructs a refreshed `CachedApp` while preserving tool-specific metadata from `prev`.
+#[allow(clippy::too_many_arguments)]
+fn build_updated_cache_entry(
+    recipe: &recipe::Recipe,
+    local_version: String,
+    remote_version: String,
+    download_url: String,
+    update_available: bool,
+    managed: bool,
+    sha256: Option<String>,
+    prev: Option<&CachedApp>,
+) -> CachedApp {
+    CachedApp {
+        name: recipe.name.clone(),
+        package_type: recipe.package_type,
+        local_version,
+        remote_version,
+        download_url,
+        update_available,
+        managed,
+        sha256,
+        installed_files: prev.map(|p| p.installed_files.clone()).unwrap_or_default(),
+        install_root: prev.and_then(|p| p.install_root.clone()),
+        installed_on_request: prev.map(|p| p.installed_on_request).unwrap_or(true),
+        required_by: prev.map(|p| p.required_by.clone()).unwrap_or_default(),
+        is_library_dep: prev.map(|p| p.is_library_dep).unwrap_or(false),
+        keg_only: prev
+            .map(|p| p.keg_only)
+            .unwrap_or_else(|| recipe.is_keg_only()),
+        bottle_rebuild: prev.map(|p| p.bottle_rebuild).unwrap_or(0),
+        config_files: prev.map(|p| p.config_files.clone()).unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_package_type_flag() {
+        let mk = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_package_type_flag(&mk(&["rpm", "install", "jq"])), Ok(None));
+        assert_eq!(
+            parse_package_type_flag(&mk(&["rpm", "install", "--tool", "emacs"])),
+            Ok(Some(PackageType::Tool))
+        );
+        assert_eq!(
+            parse_package_type_flag(&mk(&["rpm", "install", "--formula", "emacs"])),
+            Ok(Some(PackageType::Tool))
+        );
+        assert_eq!(
+            parse_package_type_flag(&mk(&["rpm", "install", "--app", "emacs"])),
+            Ok(Some(PackageType::App))
+        );
+        assert_eq!(
+            parse_package_type_flag(&mk(&["rpm", "install", "--cask", "emacs"])),
+            Ok(Some(PackageType::App))
+        );
+        assert!(parse_package_type_flag(&mk(&["rpm", "install", "--app", "--tool", "emacs"])).is_err());
+    }
+
+    #[test]
+    fn test_build_updated_cache_entry_preserves_tool_metadata() {
+        let tool_recipe: recipe::Recipe = toml::from_str(
+            r#"
+name = "oniguruma"
+package_type = "tool"
+origin = "homebrew"
+track = "verified"
+
+[source]
+type = "homebrew_formula"
+formula = "oniguruma"
+
+[livecheck]
+strategy = "homebrew_formula"
+formula = "oniguruma"
+"#,
+        )
+        .unwrap();
+
+        let prev = CachedApp {
+            name: "oniguruma".to_string(),
+            package_type: PackageType::Tool,
+            local_version: "6.9.9".to_string(),
+            remote_version: "6.9.9".to_string(),
+            managed: true,
+            installed_files: vec!["bin/foo".to_string()],
+            install_root: Some("deps/oniguruma/6.9.9".to_string()),
+            installed_on_request: false,
+            required_by: vec!["jq".to_string()],
+            is_library_dep: true,
+            keg_only: false,
+            bottle_rebuild: 1,
+            ..Default::default()
+        };
+
+        let updated = build_updated_cache_entry(
+            &tool_recipe,
+            "6.9.9".to_string(),
+            "6.9.10".to_string(),
+            "https://ghcr.io/v2/homebrew/core/oniguruma/blobs/sha256:bb".to_string(),
+            true,
+            true,
+            Some("bb".to_string()),
+            Some(&prev),
+        );
+
+        assert_eq!(updated.package_type, PackageType::Tool);
+        assert_eq!(updated.installed_files, vec!["bin/foo"]);
+        assert_eq!(updated.install_root.as_deref(), Some("deps/oniguruma/6.9.9"));
+        assert!(!updated.installed_on_request);
+        assert_eq!(updated.required_by, vec!["jq"]);
+        assert!(updated.is_library_dep);
+        assert_eq!(updated.bottle_rebuild, 1);
+    }
+
+    #[test]
+    fn test_resolve_single_query_disambiguates_same_name_app_and_tool() {
+        let app_rec: recipe::Recipe = toml::from_str(
+            r#"
+name = "emacs"
+package_type = "app"
+bundle_name = "Emacs.app"
+[source]
+type = "homebrew_cask"
+cask = "emacs"
+[livecheck]
+strategy = "homebrew_cask"
+cask = "emacs"
+"#,
+        )
+        .unwrap();
+        let tool_rec: recipe::Recipe = toml::from_str(
+            r#"
+name = "emacs"
+package_type = "tool"
+[source]
+type = "homebrew_formula"
+formula = "emacs"
+[livecheck]
+strategy = "homebrew_formula"
+formula = "emacs"
+"#,
+        )
+        .unwrap();
+        let recipes = vec![app_rec, tool_rec];
+
+        // Ambiguous without flag -> None
+        assert!(resolve_single_query("emacs", &recipes, false, None, None, false).is_none());
+
+        // Explicit --app selects App
+        let chosen_app =
+            resolve_single_query("emacs", &recipes, false, None, Some(PackageType::App), false)
+                .unwrap();
+        assert_eq!(chosen_app.package_type, PackageType::App);
+
+        // Explicit --tool selects Tool (even with --upstream override, falls back cleanly)
+        let chosen_tool = resolve_single_query(
+            "emacs",
+            &recipes,
+            false,
+            Some(config::HomebrewTrack::Upstream),
+            Some(PackageType::Tool),
+            false,
+        )
+        .unwrap();
+        assert_eq!(chosen_tool.package_type, PackageType::Tool);
+    }
+
+    #[test]
+    fn test_parse_quarantine_flag_and_cask_default() {
+        let mk = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!parse_quarantine_flag(&mk(&["rpm", "install", "vlc"])));
+        assert!(parse_quarantine_flag(&mk(&[
+            "rpm",
+            "install",
+            "--no-quarantine",
+            "vlc"
+        ])));
+        assert!(parse_quarantine_flag(&mk(&[
+            "rpm",
+            "upgrade",
+            "--strip-quarantine"
+        ])));
+
+        let info = network::HomebrewCaskInfo {
+            token: "vlc".to_string(),
+            name: "VLC".to_string(),
+            desc: None,
+            homepage: None,
+            version: "3.0.21".to_string(),
+            bundle_name: "VLC.app".to_string(),
+            download_url: "https://example.com/vlc.dmg".to_string(),
+            sha256: Some("abc".to_string()),
+            conflicts: vec![],
+            disabled: false,
+            disable_reason: None,
+        };
+
+        // Default for Homebrew cask is quarantine_strip = false
+        let default_toml =
+            generate_cask_recipe_toml(&info, config::HomebrewTrack::Default, false);
+        let default_rec: recipe::Recipe = toml::from_str(&default_toml).unwrap();
+        assert!(!default_rec.quarantine_strip);
+
+        // Opt-in via --no-quarantine sets quarantine_strip = true
+        let forced_toml =
+            generate_cask_recipe_toml(&info, config::HomebrewTrack::Default, true);
+        let forced_rec: recipe::Recipe = toml::from_str(&forced_toml).unwrap();
+        assert!(forced_rec.quarantine_strip);
+    }
 
     #[test]
     fn test_recipes_conflict_with_each_other() {
@@ -1094,5 +1903,46 @@ cask = "vlc"
         assert!(recipes_conflict_with_each_other(&chromium, &snapshot));
         assert!(recipes_conflict_with_each_other(&snapshot, &chromium));
         assert!(!recipes_conflict_with_each_other(&chromium, &vlc));
+    }
+
+    #[test]
+    fn test_format_tool_path_hint() {
+        let local_pfx = std::path::Path::new("local");
+        let files = vec![
+            "bin/fastfetch".to_string(),
+            "share/man/man1/fastfetch.1".to_string(),
+        ];
+
+        // Dev mode prints explicit notice and direct path
+        let dev_hint = format_tool_path_hint(true, local_pfx, &files, "/usr/bin:/bin").unwrap();
+        assert!(dev_hint.contains("Installed via dev mode"));
+        assert!(dev_hint.contains("not in $PATH"));
+        assert!(dev_hint.contains("./local/bin/fastfetch"));
+
+        // Library/share-only tool with no bin/ or sbin/ returns None
+        assert!(format_tool_path_hint(
+            true,
+            local_pfx,
+            &["share/doc/readme.txt".to_string()],
+            ""
+        )
+        .is_none());
+
+        // Installed mode with /opt/rpm/bin in $PATH returns None
+        let opt_pfx = std::path::Path::new("/opt/rpm");
+        assert!(format_tool_path_hint(
+            false,
+            opt_pfx,
+            &files,
+            "/opt/rpm/bin:/opt/rpm/sbin:/usr/bin"
+        )
+        .is_none());
+
+        // Installed mode missing /opt/rpm/sbin from $PATH returns notice for /opt/rpm/sbin
+        let sbin_files = vec!["bin/mytool".to_string(), "sbin/mydaemon".to_string()];
+        let sbin_hint =
+            format_tool_path_hint(false, opt_pfx, &sbin_files, "/opt/rpm/bin:/usr/bin").unwrap();
+        assert!(sbin_hint.contains("/opt/rpm/sbin"));
+        assert!(!sbin_hint.contains("/opt/rpm/bin "));
     }
 }

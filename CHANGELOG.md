@@ -10,6 +10,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.5.0] - 2026-12-07
+
+### Added
+- **Homebrew Formula & CLI Tool Support (`package_type = "tool"`)**:
+  - Full Homebrew Formula JSON API (`formulae.brew.sh/api/formula/<name>.json`) support in `src/formula.rs`, storing complete lossless formula metadata under `[homebrew_formula]` in `recipes/homebrew/formula/<name>.toml`.
+  - macOS codename resolution (including macOS 26 Tahoe) with downward OS bottle fallback (`arm64_<codename>`, `<codename>`, `all`), platform & relocatability guards (`versions.bottle == false`, `bottle_disabled`, Linux-only rejection, `pour_bottle_only_if == "default_prefix"`), `variations`-aware runtime dependency overrides, and `uses_from_macos_bounds` evaluation.
+  - Transitive runtime dependency graph resolution (`resolve_dependency_graph`) with topological ordering, diamond deduplication, and cycle detection.
+  - Lean direct-expose layout (`bin/`, `sbin/`, `share/`, `etc/bash_completion.d/` exposed into `/opt/rpm/` or `./local/` in Dev Mode) paired with version-isolated library dependencies (`deps/<name>/<ver>/`), private/keg-only tool roots (`pkg/<name>/<ver>/`), and unversioned `opt/<name>` symlinks.
+  - Mach-O load-command relocation (`otool -l` + `install_name_tool` with `opt/<name>` headerpad fallback), mandatory ad-hoc `codesign --force --sign -`, text placeholder substitution (`@@HOMEBREW_*@@`), and symlink target rewriting for exposed `bin/`/`sbin/`/`share/` links pointing into private subdirs.
+  - Safe execution of declarative `post_install_steps` (`symlink`, `mkdir_p`, `copy`, `touch`, `set_permissions`, `remove`, `link_children`, `run`) with prefix containment, plus `caveats` display.
+  - Three-tier conflict and pre-flight file collision protection (preserving unmanaged files), dependency promotion (`installed_on_request`), and ref-counted cascading orphan auto-cleanup on `uninstall` and `upgrade`.
+- **CLI Disambiguation, Quarantine Control & Path Hints**:
+  - Added `--app` / `--tool` (aliases `--cask` / `--formula`) disambiguation flags on `install` and `uninstall` when a query matches both an app and a tool.
+  - Added warning and verified-bottle fallback when `--upstream` is passed for a tool.
+  - Added opt-in `--no-quarantine` (alias `--strip-quarantine`) flag on `install` and `upgrade`.
+  - Added post-install Dev-mode / missing-`$PATH` executable hints via `format_tool_path_hint`.
+- **Curl-Executable Root Installer & Uninstaller (`install.sh`, `uninstall.sh`)**:
+  - Replaced `scripts/install-local.sh` and `scripts/uninstall-local.sh` with root-level `install.sh` and `uninstall.sh` supporting `/dev/tty` prompts over `curl`.
+  - Prompts Apple Silicon (`arm64`, macOS 12+) users to either download the SHA-256 verified pre-compiled binary from GitHub Releases or compile from scratch via `cargo`, registers both `/opt/rpm/bin` and `/opt/rpm/sbin` in `/etc/paths.d/rpm`, and seeds `~/.rpm/recipes/rpm/`.
+
+### Changed
+- **Native Recipe Layout**: Moved native curated recipes into `recipes/rpm/app/` (with `recipes/rpm/tool/` supported for native tools) and updated `fetch_raw_github_recipes` URLs to `Rory-Miley/rorys-package-manager`.
+- **Homebrew Quarantine Defaults & Read-Only Bottle Handling**: Defaulted `quarantine_strip = false` for Homebrew casks and formulae; updated `local::remove_quarantine` (`xattr -drs` with `TreeWriteGuard`) to strip quarantine cleanly on read-only `0o444`/`0o555` bottle files without leaking stderr.
+- **Pacman-Style Config, Upgrade & Directory Tidiness**: Tracked `etc/` config SHA-256 hashes in `cache.toml` (`config_files`) to update untouched defaults and preserve user-modified configs across upgrades and uninstalls; tracked `etc/bash_completion.d/` in `installed_files`; removed unconditional `var/` creation; pruned stale upgrade files, superseded `pkg/<name>/<old_ver>` directories, and empty non-`bin`/`sbin` prefix directories.
+- **Release Workflow & Git Hygiene**: Added GitHub Release ARM64 binary build/upload prompts and instructions to `AGENTS.md`; updated `.gitignore` to ignore all machine-local `/local/*` state (keeping `/local/.gitkeep`).
+
+---
+
 ## [0.4.5] - 2026-10-20
 
 ### Added

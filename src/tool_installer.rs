@@ -1,0 +1,2806 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
+
+use crate::cache::{self, CachedApp, UpdateCache};
+use crate::formula::HomebrewFormulaMetadata;
+use crate::local;
+use crate::paths;
+use crate::recipe::{self, PackageType, Recipe};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottleKind {
+    CliTool,
+    LibraryDep,
+    KegOnlyTool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MachoLinkage {
+    pub id: Option<String>,
+    pub dylibs: Vec<String>,
+    pub rpaths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelocationContext {
+    pub prefix_abs: PathBuf,
+    pub self_name: String,
+    pub self_pkg_ver: String,
+    pub self_root_abs: PathBuf,
+    pub dep_roots_abs: HashMap<String, PathBuf>,
+    pub dep_opt_abs: HashMap<String, PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledToolRecord {
+    pub install_root_rel: Option<String>,
+    pub installed_files: Vec<String>,
+    pub config_files: BTreeMap<String, String>,
+    pub is_library_dep: bool,
+    pub keg_only: bool,
+}
+
+// ============================================================================
+// Bottle Extraction & Classification
+// ============================================================================
+
+/// Extracts a `.tar.gz` Homebrew bottle tarball into `extract_dir` and locates `<name>/<pkg_ver>`.
+pub fn extract_bottle_tarball(
+    archive: &Path,
+    extract_dir: &Path,
+    expected_name: &str,
+    expected_pkg_ver: &str,
+) -> Result<PathBuf, String> {
+    let _ = fs::remove_dir_all(extract_dir);
+    fs::create_dir_all(extract_dir)
+        .map_err(|e| format!("Failed to create bottle extract dir: {}", e))?;
+
+    let output = Command::new("tar")
+        .args([
+            "-xzf",
+            archive.to_str().unwrap_or_default(),
+            "-C",
+            extract_dir.to_str().unwrap_or_default(),
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run tar on bottle: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("tar failed extracting bottle: {}", stderr.trim()));
+    }
+
+    let preferred = extract_dir.join(expected_name).join(expected_pkg_ver);
+    if preferred.is_dir() {
+        return Ok(preferred);
+    }
+
+    // Fallback: inspect <extract_dir>/<pkg_dir>/<ver_dir>
+    if let Ok(top_entries) = fs::read_dir(extract_dir) {
+        for top in top_entries.flatten() {
+            let top_path = top.path();
+            if top_path.is_dir() {
+                if let Ok(sub_entries) = fs::read_dir(&top_path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        if sub_path.is_dir() {
+                            return Ok(sub_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Could not locate bottle root '{}/{}' inside {}",
+        expected_name,
+        expected_pkg_ver,
+        archive.display()
+    ))
+}
+
+fn dir_has_dylibs(lib_dir: &Path) -> bool {
+    if !lib_dir.is_dir() {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(lib_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".dylib") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dir_has_non_config_bin(bin_dir: &Path) -> bool {
+    if !bin_dir.is_dir() {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(bin_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if !name.ends_with("-config") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classifies an extracted bottle root as `KegOnlyTool`, `LibraryDep`, or `CliTool`.
+pub fn classify_bottle_root(
+    bottle_root: &Path,
+    is_requested: bool,
+    is_keg_only: bool,
+) -> BottleKind {
+    if is_keg_only {
+        return BottleKind::KegOnlyTool;
+    }
+    let has_dylibs = dir_has_dylibs(&bottle_root.join("lib"));
+    let has_real_bins = dir_has_non_config_bin(&bottle_root.join("bin"))
+        || dir_has_non_config_bin(&bottle_root.join("sbin"));
+
+    if has_dylibs && (!is_requested || !has_real_bins) {
+        BottleKind::LibraryDep
+    } else {
+        BottleKind::CliTool
+    }
+}
+
+// ============================================================================
+// Mach-O Detection, Parsing, Relocation & Ad-Hoc Code Signing
+// ============================================================================
+
+/// Returns true if `path` is a regular file with a Mach-O or Fat/Universal Mach-O header.
+pub fn is_macho_file(path: &Path) -> bool {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 8 {
+        return false;
+    }
+
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut header = [0u8; 8];
+    if f.read_exact(&mut header).is_err() {
+        return false;
+    }
+
+    let magic_be = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let magic_le = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+
+    // 32/64-bit Mach-O magics
+    if matches!(
+        magic_be,
+        0xfeed_face | 0xcefa_edfe | 0xfeed_facf | 0xcffa_edfe
+    ) || matches!(
+        magic_le,
+        0xfeed_face | 0xcefa_edfe | 0xfeed_facf | 0xcffa_edfe
+    ) {
+        return true;
+    }
+
+    // Fat/Universal Mach-O (0xcafebabe). Distinguish from Java .class files by checking nfat_arch <= 20.
+    if magic_be == 0xcafe_babe || magic_be == 0xbeba_feca {
+        let nfat = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        return (1..=20).contains(&nfat);
+    }
+
+    false
+}
+
+/// Parses `otool -l` output into `LC_ID_DYLIB`, `LC_LOAD_*_DYLIB`/`LC_REEXPORT_DYLIB`, and `LC_RPATH`.
+pub fn parse_otool_l_output(stdout: &str) -> MachoLinkage {
+    let mut linkage = MachoLinkage::default();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        IdDylib,
+        LoadDylib,
+        Rpath,
+    }
+    let mut current = Section::None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("Load command ") {
+            current = Section::None;
+            continue;
+        }
+        if let Some(cmd) = line.strip_prefix("cmd ") {
+            let cmd = cmd.trim();
+            current = match cmd {
+                "LC_ID_DYLIB" => Section::IdDylib,
+                "LC_LOAD_DYLIB" | "LC_LOAD_WEAK_DYLIB" | "LC_REEXPORT_DYLIB" => Section::LoadDylib,
+                "LC_RPATH" => Section::Rpath,
+                _ => Section::None,
+            };
+            continue;
+        }
+
+        if current == Section::IdDylib || current == Section::LoadDylib {
+            if let Some(rest) = line.strip_prefix("name ") {
+                let path = rest
+                    .rsplit_once(" (offset")
+                    .map(|(p, _)| p)
+                    .unwrap_or(rest)
+                    .trim()
+                    .to_string();
+                if !path.is_empty() {
+                    if current == Section::IdDylib {
+                        linkage.id = Some(path);
+                    } else if !linkage.dylibs.contains(&path) {
+                        linkage.dylibs.push(path);
+                    }
+                }
+                current = Section::None;
+            }
+        } else if current == Section::Rpath {
+            if let Some(rest) = line.strip_prefix("path ") {
+                let path = rest
+                    .rsplit_once(" (offset")
+                    .map(|(p, _)| p)
+                    .unwrap_or(rest)
+                    .trim()
+                    .to_string();
+                if !path.is_empty() && !linkage.rpaths.contains(&path) {
+                    linkage.rpaths.push(path);
+                }
+                current = Section::None;
+            }
+        }
+    }
+
+    linkage
+}
+
+fn resolve_pkg_root_for<'a>(
+    pkg: &str,
+    ctx: &'a RelocationContext,
+    prefer_short_opt: bool,
+) -> PathBuf {
+    let lower = pkg.to_lowercase();
+    if lower == ctx.self_name.to_lowercase() {
+        if prefer_short_opt {
+            return ctx.prefix_abs.join("opt").join(&ctx.self_name);
+        }
+        return ctx.self_root_abs.clone();
+    }
+    if prefer_short_opt {
+        if let Some(opt_p) = ctx.dep_opt_abs.get(&lower) {
+            return opt_p.clone();
+        }
+        return ctx.prefix_abs.join("opt").join(pkg);
+    }
+    if let Some(dep_p) = ctx.dep_roots_abs.get(&lower) {
+        return dep_p.clone();
+    }
+    ctx.prefix_abs.join("opt").join(pkg)
+}
+
+/// Rewrites Homebrew placeholders and hardcoded `/opt/homebrew` or `/usr/local` paths
+/// inside Mach-O load commands into rpm's prefix/deps/pkg layout.
+pub fn compute_relocated_path(
+    old_path: &str,
+    ctx: &RelocationContext,
+    prefer_short_opt: bool,
+) -> Option<String> {
+    // 1. @@HOMEBREW_CELLAR@@/<pkg>/<ver>/<rest>
+    if let Some(after) = old_path.strip_prefix("@@HOMEBREW_CELLAR@@/") {
+        let mut parts = after.splitn(3, '/');
+        if let (Some(pkg), Some(_ver), rest_opt) = (parts.next(), parts.next(), parts.next()) {
+            let root = resolve_pkg_root_for(pkg, ctx, prefer_short_opt);
+            return Some(match rest_opt {
+                Some(rest) if !rest.is_empty() => root.join(rest).to_string_lossy().to_string(),
+                _ => root.to_string_lossy().to_string(),
+            });
+        }
+    }
+
+    // 2. @@HOMEBREW_PREFIX@@/...
+    if let Some(after) = old_path.strip_prefix("@@HOMEBREW_PREFIX@@/") {
+        if let Some(opt_after) = after.strip_prefix("opt/") {
+            let mut parts = opt_after.splitn(2, '/');
+            if let Some(pkg) = parts.next() {
+                let root = resolve_pkg_root_for(pkg, ctx, prefer_short_opt);
+                return Some(match parts.next() {
+                    Some(rest) if !rest.is_empty() => root.join(rest).to_string_lossy().to_string(),
+                    _ => root.to_string_lossy().to_string(),
+                });
+            }
+        }
+        if let Some(cellar_after) = after.strip_prefix("Cellar/") {
+            let mut parts = cellar_after.splitn(3, '/');
+            if let (Some(pkg), Some(_ver), rest_opt) = (parts.next(), parts.next(), parts.next()) {
+                let root = resolve_pkg_root_for(pkg, ctx, prefer_short_opt);
+                return Some(match rest_opt {
+                    Some(rest) if !rest.is_empty() => {
+                        root.join(rest).to_string_lossy().to_string()
+                    }
+                    _ => root.to_string_lossy().to_string(),
+                });
+            }
+        }
+        return Some(ctx.prefix_abs.join(after).to_string_lossy().to_string());
+    }
+
+    // 3. @@HOMEBREW_REPOSITORY@@ / @@HOMEBREW_LIBRARY@@
+    for marker in ["@@HOMEBREW_REPOSITORY@@/", "@@HOMEBREW_LIBRARY@@/"] {
+        if let Some(after) = old_path.strip_prefix(marker) {
+            return Some(ctx.prefix_abs.join(after).to_string_lossy().to_string());
+        }
+    }
+
+    // 4. Literal /opt/homebrew/... or /usr/local/... prefixes
+    for hb_prefix in ["/opt/homebrew/", "/usr/local/"] {
+        if let Some(after) = old_path.strip_prefix(hb_prefix) {
+            if let Some(opt_after) = after.strip_prefix("opt/") {
+                let mut parts = opt_after.splitn(2, '/');
+                if let Some(pkg) = parts.next() {
+                    let root = resolve_pkg_root_for(pkg, ctx, prefer_short_opt);
+                    return Some(match parts.next() {
+                        Some(rest) if !rest.is_empty() => {
+                            root.join(rest).to_string_lossy().to_string()
+                        }
+                        _ => root.to_string_lossy().to_string(),
+                    });
+                }
+            }
+            if let Some(cellar_after) = after.strip_prefix("Cellar/") {
+                let mut parts = cellar_after.splitn(3, '/');
+                if let (Some(pkg), Some(_ver), rest_opt) = (parts.next(), parts.next(), parts.next())
+                {
+                    let root = resolve_pkg_root_for(pkg, ctx, prefer_short_opt);
+                    return Some(match rest_opt {
+                        Some(rest) if !rest.is_empty() => {
+                            root.join(rest).to_string_lossy().to_string()
+                        }
+                        _ => root.to_string_lossy().to_string(),
+                    });
+                }
+            }
+            // Only rewrite known Homebrew subdirectories under /usr/local/ or /opt/homebrew/
+            let known_subs = [
+                "lib/",
+                "bin/",
+                "sbin/",
+                "share/",
+                "etc/",
+                "var/",
+                "include/",
+                "Frameworks/",
+            ];
+            if known_subs.iter().any(|s| after.starts_with(s)) {
+                return Some(ctx.prefix_abs.join(after).to_string_lossy().to_string());
+            }
+        }
+    }
+
+    None
+}
+
+struct PermissionGuard {
+    path: PathBuf,
+    original_mode: Option<u32>,
+}
+
+impl PermissionGuard {
+    fn make_writable(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("Failed to stat {}: {}", path.display(), e))?;
+        let orig = meta.permissions().mode();
+        if orig & 0o200 == 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(orig | 0o200);
+            fs::set_permissions(path, perms)
+                .map_err(|e| format!("Failed to chmod u+w {}: {}", path.display(), e))?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                original_mode: Some(orig),
+            })
+        } else {
+            Ok(Self {
+                path: path.to_path_buf(),
+                original_mode: None,
+            })
+        }
+    }
+}
+
+impl Drop for PermissionGuard {
+    fn drop(&mut self) {
+        if let Some(mode) = self.original_mode {
+            if let Ok(meta) = fs::metadata(&self.path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(mode);
+                let _ = fs::set_permissions(&self.path, perms);
+            }
+        }
+    }
+}
+
+fn run_install_name_tool(args: &[&str], file: &Path) -> Result<(), String> {
+    let out = Command::new("install_name_tool")
+        .args(args)
+        .arg(file)
+        .output()
+        .map_err(|e| format!("Failed to run install_name_tool: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Relocates Mach-O load commands in `path` via `install_name_tool` and ad-hoc signs via `codesign`.
+pub fn relocate_macho_file(path: &Path, ctx: &RelocationContext) -> Result<bool, String> {
+    let otool_out = Command::new("otool")
+        .args(["-l", path.to_str().unwrap_or_default()])
+        .output()
+        .map_err(|e| format!("Failed to run otool on {}: {}", path.display(), e))?;
+
+    if !otool_out.status.success() {
+        return Err(format!(
+            "otool failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&otool_out.stderr).trim()
+        ));
+    }
+
+    let linkage = parse_otool_l_output(&String::from_utf8_lossy(&otool_out.stdout));
+
+    let id_change = linkage
+        .id
+        .as_deref()
+        .and_then(|old| compute_relocated_path(old, ctx, false).map(|new_p| (old, new_p)));
+
+    let dylib_changes: Vec<(&str, String, String)> = linkage
+        .dylibs
+        .iter()
+        .filter_map(|old| {
+            let primary = compute_relocated_path(old, ctx, false)?;
+            let fallback = compute_relocated_path(old, ctx, true).unwrap_or_else(|| primary.clone());
+            Some((old.as_str(), primary, fallback))
+        })
+        .collect();
+
+    let rpath_changes: Vec<(&str, String, String)> = linkage
+        .rpaths
+        .iter()
+        .filter_map(|old| {
+            let primary = compute_relocated_path(old, ctx, false)?;
+            let fallback = compute_relocated_path(old, ctx, true).unwrap_or_else(|| primary.clone());
+            Some((old.as_str(), primary, fallback))
+        })
+        .collect();
+
+    if id_change.is_none() && dylib_changes.is_empty() && rpath_changes.is_empty() {
+        return Ok(false);
+    }
+
+    let _guard = PermissionGuard::make_writable(path)?;
+
+    if let Some((old_id, new_id)) = &id_change {
+        if let Err(err) = run_install_name_tool(&["-id", new_id], path) {
+            if let Some(short_id) = compute_relocated_path(old_id, ctx, true) {
+                run_install_name_tool(&["-id", &short_id], path).map_err(|e2| {
+                    format!(
+                        "install_name_tool -id failed on {}: {} (fallback: {})",
+                        path.display(),
+                        err,
+                        e2
+                    )
+                })?;
+            } else {
+                return Err(format!(
+                    "install_name_tool -id failed on {}: {}",
+                    path.display(),
+                    err
+                ));
+            }
+        }
+    }
+
+    for (old, new_p, short_p) in &dylib_changes {
+        if let Err(err) = run_install_name_tool(&["-change", old, new_p], path) {
+            if short_p != new_p {
+                run_install_name_tool(&["-change", old, short_p], path).map_err(|e2| {
+                    format!(
+                        "install_name_tool -change failed on {}: {} (fallback: {})",
+                        path.display(),
+                        err,
+                        e2
+                    )
+                })?;
+            } else {
+                return Err(format!(
+                    "install_name_tool -change failed on {}: {}",
+                    path.display(),
+                    err
+                ));
+            }
+        }
+    }
+
+    for (old, new_p, short_p) in &rpath_changes {
+        if let Err(err) = run_install_name_tool(&["-rpath", old, new_p], path) {
+            if short_p != new_p {
+                run_install_name_tool(&["-rpath", old, short_p], path).map_err(|e2| {
+                    format!(
+                        "install_name_tool -rpath failed on {}: {} (fallback: {})",
+                        path.display(),
+                        err,
+                        e2
+                    )
+                })?;
+            } else {
+                return Err(format!(
+                    "install_name_tool -rpath failed on {}: {}",
+                    path.display(),
+                    err
+                ));
+            }
+        }
+    }
+
+    // Ad-hoc sign modified Mach-O binary (mandatory on Apple Silicon)
+    let cs_out = Command::new("codesign")
+        .args(["--force", "--sign", "-", path.to_str().unwrap_or_default()])
+        .output()
+        .map_err(|e| format!("Failed to run codesign on {}: {}", path.display(), e))?;
+    if !cs_out.status.success() {
+        return Err(format!(
+            "codesign failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&cs_out.stderr).trim()
+        ));
+    }
+
+    Ok(true)
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    collect_files_recursive(&p, out);
+                } else if meta.is_file() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+}
+
+fn is_probably_text_file(path: &Path) -> bool {
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 8192];
+    let n = match f.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    !buf[..n].contains(&0)
+}
+
+fn replace_placeholders_in_text(content: &str, ctx: &RelocationContext) -> Option<String> {
+    if !content.contains("@@HOMEBREW_") {
+        return None;
+    }
+
+    let mut updated = content.to_string();
+    let self_cellar_marker = format!("@@HOMEBREW_CELLAR@@/{}/{}", ctx.self_name, ctx.self_pkg_ver);
+    updated = updated.replace(
+        &self_cellar_marker,
+        &ctx.self_root_abs.to_string_lossy(),
+    );
+
+    for (dep_lower, dep_root) in &ctx.dep_roots_abs {
+        let prefix_opt = format!("@@HOMEBREW_PREFIX@@/opt/{}", dep_lower);
+        updated = updated.replace(&prefix_opt, &dep_root.to_string_lossy());
+    }
+
+    let self_opt = format!("@@HOMEBREW_PREFIX@@/opt/{}", ctx.self_name);
+    updated = updated.replace(&self_opt, &ctx.self_root_abs.to_string_lossy());
+
+    let prefix_str = ctx.prefix_abs.to_string_lossy();
+    updated = updated
+        .replace("@@HOMEBREW_PREFIX@@", &prefix_str)
+        .replace("@@HOMEBREW_CELLAR@@", &format!("{}/pkg", prefix_str))
+        .replace("@@HOMEBREW_REPOSITORY@@", &prefix_str)
+        .replace("@@HOMEBREW_LIBRARY@@", &prefix_str);
+
+    if updated != content {
+        Some(updated)
+    } else {
+        None
+    }
+}
+
+/// Relocates all Mach-O binaries and text placeholders inside a staged `bottle_root`.
+pub fn relocate_bottle_contents(
+    bottle_root: &Path,
+    cellar: &str,
+    ctx: &RelocationContext,
+) -> Result<(), String> {
+    if cellar == ":any_skip_relocation" {
+        return Ok(());
+    }
+
+    let mut all_files = Vec::new();
+    collect_files_recursive(bottle_root, &mut all_files);
+
+    // Build set of receipt-reported changed_files if INSTALL_RECEIPT.json exists
+    let mut receipt_files: HashSet<PathBuf> = HashSet::new();
+    let receipt_path = bottle_root.join("INSTALL_RECEIPT.json");
+    if receipt_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&receipt_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = val.get("changed_files").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(rel) = item.as_str() {
+                            receipt_files.insert(bottle_root.join(rel));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let text_subdirs = ["bin", "sbin", "etc", "libexec", "lib", "share", "include"];
+
+    for file in all_files {
+        let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name == "INSTALL_RECEIPT.json" {
+            continue;
+        }
+        if is_macho_file(&file) {
+            relocate_macho_file(&file, ctx)?;
+            continue;
+        }
+
+        let in_text_dir = file
+            .strip_prefix(bottle_root)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .and_then(|c| c.as_os_str().to_str())
+            .map(|top| text_subdirs.contains(&top))
+            .unwrap_or(false);
+
+        if (receipt_files.contains(&file) || in_text_dir) && is_probably_text_file(&file) {
+            if let Ok(raw) = fs::read_to_string(&file) {
+                if let Some(replaced) = replace_placeholders_in_text(&raw, ctx) {
+                    let _guard = PermissionGuard::make_writable(&file)?;
+                    fs::write(&file, replaced).map_err(|e| {
+                        format!("Failed writing relocated text {}: {}", file.display(), e)
+                    })?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Three-Tier Conflict & Pre-Flight File Collision Protection
+// ============================================================================
+
+/// Checks declared conflicts against both installed apps and installed tools.
+pub fn check_tool_conflicts(
+    recipe: &Recipe,
+    all_recipes: &[Recipe],
+    cache: &UpdateCache,
+) -> Result<(), String> {
+    let mut declared: Vec<String> = recipe.conflicting_applications.clone();
+    if let Some(ref meta) = recipe.homebrew_formula {
+        for c in &meta.dependencies.conflicts_with {
+            if !declared.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                declared.push(c.clone());
+            }
+        }
+    }
+
+    for conflict in &declared {
+        if let Some(entry) = cache
+            .apps
+            .iter()
+            .find(|a| a.managed && a.name.eq_ignore_ascii_case(conflict))
+        {
+            return Err(format!(
+                "Cannot install tool '{}' because conflicting package '{}' is currently installed.\n  \
+                 Uninstall it first: {} uninstall {}",
+                recipe.name,
+                entry.name,
+                paths::runner_cmd(),
+                entry.name.to_lowercase()
+            ));
+        }
+        if let Some(other_app) = recipe::find_recipe_by_type(conflict, all_recipes, PackageType::App)
+        {
+            if local::get_recipe_local_version(other_app).is_some() {
+                return Err(format!(
+                    "Cannot install tool '{}' because conflicting application '{}' is installed.\n  \
+                     Remove or uninstall '{}' first.",
+                    recipe.name, other_app.name, other_app.name
+                ));
+            }
+        }
+    }
+
+    // Bidirectional: check if any installed recipe conflicts with this tool
+    for other in all_recipes {
+        if other.name.eq_ignore_ascii_case(&recipe.name) && other.package_type == recipe.package_type
+        {
+            continue;
+        }
+        let other_conflicts = other
+            .conflicting_applications
+            .iter()
+            .any(|c| recipe.matches(c))
+            || other
+                .homebrew_formula
+                .as_ref()
+                .map(|m| {
+                    m.dependencies
+                        .conflicts_with
+                        .iter()
+                        .any(|c| recipe.matches(c))
+                })
+                .unwrap_or(false);
+        if other_conflicts {
+            let installed = cache
+                .find_by_type(&other.name, other.package_type)
+                .map(|a| a.managed)
+                .unwrap_or(false)
+                || (!other.is_tool() && local::get_recipe_local_version(other).is_some());
+            if installed {
+                return Err(format!(
+                    "Cannot install tool '{}' because installed package '{}' conflicts with it.",
+                    recipe.name, other.name
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn link_overwrite_allows(link_overwrite: &[String], rel_path: &str) -> bool {
+    link_overwrite.iter().any(|pat| {
+        let clean = pat.trim_start_matches('/');
+        rel_path == clean || rel_path.starts_with(&format!("{}/", clean.trim_end_matches('/')))
+    })
+}
+
+/// Verifies that none of `staged_exposed_rel_paths` collide with an unmanaged file
+/// (Invariant #1) or another rpm-managed tool (unless allowed by `link_overwrite`).
+pub fn check_preflight_file_collisions(
+    staged_exposed_rel_paths: &[String],
+    pkg_name: &str,
+    link_overwrite: &[String],
+    prefix: &Path,
+    cache: &UpdateCache,
+) -> Result<(), String> {
+    for rel in staged_exposed_rel_paths {
+        let target = prefix.join(rel);
+        let exists = fs::symlink_metadata(&target).is_ok();
+        if let Some(owner) = cache.file_owner(rel) {
+            if owner.name.eq_ignore_ascii_case(pkg_name) {
+                continue;
+            }
+            if !link_overwrite_allows(link_overwrite, rel) {
+                return Err(format!(
+                    "File collision: '{}' is already owned by rpm-managed tool '{}'.",
+                    target.display(),
+                    owner.name
+                ));
+            }
+        } else if exists {
+            return Err(format!(
+                "Refusing to overwrite unmanaged file '{}' (not managed by rpm).\n  \
+                 Remove or back up '{}' first before installing '{}'.",
+                target.display(),
+                target.display(),
+                pkg_name
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Installation, Post-Install Steps, Promotion & Ref-Counted Cleanup
+// ============================================================================
+
+fn collect_rel_paths_in_subdir(root: &Path, subdir: &str, out: &mut Vec<String>) {
+    let base = root.join(subdir);
+    if !base.is_dir() {
+        return;
+    }
+    fn walk(dir: &Path, prefix_rel: &Path, out: &mut Vec<String>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let rel = prefix_rel.join(entry.file_name());
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        walk(&p, &rel, out);
+                    } else {
+                        out.push(rel.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    walk(&base, Path::new(subdir), out);
+}
+
+/// Lists all relative paths (e.g. `bin/jq`, `share/man/man1/jq.1`, `etc/bash_completion.d/jq`)
+/// that will be exposed directly under `prefix` for this `BottleKind`.
+pub fn collect_exposed_rel_paths(bottle_root: &Path, kind: BottleKind) -> Vec<String> {
+    if kind != BottleKind::CliTool {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for subdir in ["bin", "sbin", "share", "etc/bash_completion.d"] {
+        collect_rel_paths_in_subdir(bottle_root, subdir, &mut out);
+    }
+    out.sort();
+    out
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Rewrites symlink targets for files exposed into `bin/`, `sbin/`, or `share/` when
+/// they point into private bottle subdirectories (`libexec/`, `lib/`, `include/`, `Frameworks/`)
+/// so they continue to resolve under `<prefix>/pkg/<name>/<ver>/...`.
+pub fn rewrite_exposed_symlink_target(
+    src: &Path,
+    rel_path: &str,
+    bottle_root: &Path,
+    install_root_rel: &str,
+    ctx: &RelocationContext,
+) -> Result<PathBuf, String> {
+    let target = fs::read_link(src)
+        .map_err(|e| format!("Failed reading symlink {}: {}", src.display(), e))?;
+
+    if target.is_absolute() {
+        let s = target.to_string_lossy();
+        if let Some(rewritten) = compute_relocated_path(&s, ctx, false) {
+            return Ok(PathBuf::from(rewritten));
+        }
+        return Ok(target);
+    }
+
+    let norm_bottle = normalize_lexical(bottle_root);
+    let rel_parent = Path::new(rel_path).parent().unwrap_or_else(|| Path::new(""));
+    let norm_target = normalize_lexical(&norm_bottle.join(rel_parent).join(&target));
+
+    if let Ok(rel_target) = norm_target.strip_prefix(&norm_bottle) {
+        let first_comp = rel_target
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str());
+        if matches!(
+            first_comp,
+            Some("libexec" | "lib" | "include" | "Frameworks")
+        ) {
+            let depth = rel_parent
+                .components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count();
+            let mut rewritten = PathBuf::new();
+            for _ in 0..depth {
+                rewritten.push("..");
+            }
+            rewritten.push(install_root_rel);
+            rewritten.push(rel_target);
+            return Ok(rewritten);
+        }
+    }
+
+    Ok(target)
+}
+
+fn copy_exposed_entry_with_symlink_rewrite(
+    src: &Path,
+    dst: &Path,
+    rel_path: &str,
+    bottle_root: &Path,
+    install_root_rel: &str,
+    ctx: &RelocationContext,
+) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating dir {}: {}", parent.display(), e))?;
+    }
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Failed reading {}: {}", src.display(), e))?;
+    if meta.file_type().is_symlink() {
+        let new_target =
+            rewrite_exposed_symlink_target(src, rel_path, bottle_root, install_root_rel, ctx)?;
+        let _ = fs::remove_file(dst);
+        symlink(&new_target, dst)
+            .map_err(|e| format!("Failed creating symlink {}: {}", dst.display(), e))?;
+        Ok(())
+    } else {
+        copy_entry_preserving_symlinks(src, dst)
+    }
+}
+
+fn copy_entry_preserving_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating dir {}: {}", parent.display(), e))?;
+    }
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Failed reading {}: {}", src.display(), e))?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)
+            .map_err(|e| format!("Failed reading symlink {}: {}", src.display(), e))?;
+        let _ = fs::remove_file(dst);
+        symlink(&target, dst)
+            .map_err(|e| format!("Failed creating symlink {}: {}", dst.display(), e))?;
+    } else {
+        let _ = fs::remove_file(dst);
+        fs::copy(src, dst)
+            .map_err(|e| format!("Failed copying {} -> {}: {}", src.display(), dst.display(), e))?;
+        let perms = meta.permissions();
+        let _ = fs::set_permissions(dst, perms);
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Failed opening {}: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32768];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Pacman-style `etc/` config deployment:
+/// - Skips `etc/bash_completion.d/` (tracked as exposed `installed_files`).
+/// - Copies new config files and records their SHA-256 hash.
+/// - On upgrades, updates untouched defaults cleanly while preserving user-modified configs.
+fn copy_etc_configs_tracked(
+    bottle_root: &Path,
+    prefix: &Path,
+    prev_configs: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut recorded = BTreeMap::new();
+    let src_etc = bottle_root.join("etc");
+    if !src_etc.is_dir() {
+        return Ok(recorded);
+    }
+
+    fn walk(
+        dir: &Path,
+        rel_dir: &Path,
+        prefix: &Path,
+        prev_configs: Option<&BTreeMap<String, String>>,
+        recorded: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let entries =
+            fs::read_dir(dir).map_err(|e| format!("Failed reading {}: {}", dir.display(), e))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let rel = rel_dir.join(&name);
+            let rel_str = rel.to_string_lossy().to_string();
+            if rel_str == "etc/bash_completion.d" {
+                continue;
+            }
+            let sp = entry.path();
+            let dp = prefix.join(&rel);
+            let meta = fs::symlink_metadata(&sp)
+                .map_err(|e| format!("Failed stat {}: {}", sp.display(), e))?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                walk(&sp, &rel, prefix, prev_configs, recorded)?;
+            } else if meta.file_type().is_symlink() {
+                if fs::symlink_metadata(&dp).is_err() {
+                    copy_entry_preserving_symlinks(&sp, &dp)?;
+                }
+            } else {
+                let new_hash = sha256_file(&sp)?;
+                if fs::symlink_metadata(&dp).is_err() {
+                    copy_entry_preserving_symlinks(&sp, &dp)?;
+                    recorded.insert(rel_str, new_hash);
+                } else if let Some(prev_hash) = prev_configs.and_then(|m| m.get(&rel_str)) {
+                    if !prev_hash.is_empty()
+                        && sha256_file(&dp).ok().as_deref() == Some(prev_hash.as_str())
+                    {
+                        copy_entry_preserving_symlinks(&sp, &dp)?;
+                        recorded.insert(rel_str, new_hash);
+                    } else {
+                        // User modified this config: preserve user's file and keep original hash
+                        // so uninstall still knows not to delete the user-modified file.
+                        recorded.insert(rel_str, prev_hash.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    walk(&src_etc, Path::new("etc"), prefix, prev_configs, &mut recorded)?;
+    Ok(recorded)
+}
+
+fn copy_dir_recursive_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed creating {}: {}", dst.display(), e))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("Failed reading {}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&sp)
+            .map_err(|e| format!("Failed stat {}: {}", sp.display(), e))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            copy_dir_recursive_overwrite(&sp, &dp)?;
+        } else {
+            copy_entry_preserving_symlinks(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
+fn update_opt_symlink(prefix: &Path, name: &str, install_root_rel: &str) -> Result<(), String> {
+    let opt_dir = prefix.join("opt");
+    fs::create_dir_all(&opt_dir)
+        .map_err(|e| format!("Failed creating opt dir {}: {}", opt_dir.display(), e))?;
+    let link_path = opt_dir.join(name);
+    let tmp_link = opt_dir.join(format!(".{}.rpm-tmp-{}", name, std::process::id()));
+    let _ = fs::remove_file(&tmp_link);
+    let rel_target = PathBuf::from("..").join(install_root_rel);
+    symlink(&rel_target, &tmp_link)
+        .map_err(|e| format!("Failed creating opt symlink {}: {}", tmp_link.display(), e))?;
+    fs::rename(&tmp_link, &link_path)
+        .map_err(|e| format!("Failed activating opt symlink {}: {}", link_path.display(), e))?;
+    Ok(())
+}
+
+fn ensure_within_prefix(path: &Path, prefix: &Path) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(format!(
+                        "Unsafe path traversal outside prefix: {}",
+                        path.display()
+                    ));
+                }
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut norm_prefix = PathBuf::new();
+    for comp in prefix.components() {
+        match comp {
+            Component::ParentDir => {
+                norm_prefix.pop();
+            }
+            Component::CurDir => {}
+            other => norm_prefix.push(other.as_os_str()),
+        }
+    }
+    if !normalized.starts_with(&norm_prefix) {
+        return Err(format!(
+            "Refusing post_install_step path '{}' outside prefix '{}'",
+            normalized.display(),
+            norm_prefix.display()
+        ));
+    }
+    Ok(normalized)
+}
+
+fn expand_post_install_template(
+    tmpl: &str,
+    prefix: &Path,
+    pkg_name: &str,
+    install_root_abs: &Path,
+) -> PathBuf {
+    let etc_dir = prefix.join("etc");
+    let pkgetc_dir = etc_dir.join(pkg_name);
+    let var_dir = prefix.join("var");
+    let opt_dir = prefix.join("opt").join(pkg_name);
+    let pkgshare_dir = if install_root_abs.join("share").join(pkg_name).exists() {
+        install_root_abs.join("share").join(pkg_name)
+    } else {
+        prefix.join("share").join(pkg_name)
+    };
+    let libexec_dir = install_root_abs.join("libexec");
+    let bin_dir = if install_root_abs.join("bin").exists() {
+        install_root_abs.join("bin")
+    } else {
+        prefix.join("bin")
+    };
+
+    let s = tmpl
+        .replace("{{HOMEBREW_PREFIX}}", &prefix.to_string_lossy())
+        .replace("{{pkgetc}}", &pkgetc_dir.to_string_lossy())
+        .replace("{{etc}}", &etc_dir.to_string_lossy())
+        .replace("{{var}}", &var_dir.to_string_lossy())
+        .replace("{{prefix}}", &install_root_abs.to_string_lossy())
+        .replace("{{opt_prefix}}", &opt_dir.to_string_lossy())
+        .replace("{{pkgshare}}", &pkgshare_dir.to_string_lossy())
+        .replace("{{libexec}}", &libexec_dir.to_string_lossy())
+        .replace("{{bin}}", &bin_dir.to_string_lossy());
+
+    let p = PathBuf::from(&s);
+    if p.is_absolute() {
+        p
+    } else {
+        install_root_abs.join(p)
+    }
+}
+
+fn resolve_step_path_obj(
+    val: Option<&toml::Value>,
+    prefix: &Path,
+    pkg_name: &str,
+    install_root_abs: &Path,
+) -> Result<PathBuf, String> {
+    let raw = match val {
+        Some(toml::Value::String(s)) => s.clone(),
+        Some(toml::Value::Table(tbl)) => {
+            let base = tbl.get("base").and_then(|v| v.as_str());
+            let sub = tbl.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match base {
+                Some("libexec") => install_root_abs
+                    .join("libexec")
+                    .join(sub)
+                    .to_string_lossy()
+                    .to_string(),
+                Some("bin") => prefix.join("bin").join(sub).to_string_lossy().to_string(),
+                Some("etc") => prefix.join("etc").join(sub).to_string_lossy().to_string(),
+                Some("pkgetc") => prefix
+                    .join("etc")
+                    .join(pkg_name)
+                    .join(sub)
+                    .to_string_lossy()
+                    .to_string(),
+                Some("var") => prefix.join("var").join(sub).to_string_lossy().to_string(),
+                Some("prefix") => install_root_abs.join(sub).to_string_lossy().to_string(),
+                _ => sub.to_string(),
+            }
+        }
+        _ => return Err("Missing path in post_install_step".to_string()),
+    };
+    let expanded = expand_post_install_template(&raw, prefix, pkg_name, install_root_abs);
+    ensure_within_prefix(&expanded, prefix)
+}
+
+/// Executes declarative Homebrew `post_install_steps` inside `prefix`, enforcing path containment.
+pub fn run_post_install_steps(
+    meta: &HomebrewFormulaMetadata,
+    pkg_name: &str,
+    prefix: &Path,
+    install_root_abs: &Path,
+) -> Result<(), String> {
+    for step in &meta.post_install_steps {
+        let step_type = step
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match step_type {
+            "mkdir_p" | "mkpath" => {
+                let target = resolve_step_path_obj(
+                    step.get("path").or_else(|| step.get("target")),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                fs::create_dir_all(&target).map_err(|e| {
+                    format!("post_install mkdir_p failed for {}: {}", target.display(), e)
+                })?;
+            }
+            "symlink" => {
+                let source = resolve_step_path_obj(
+                    step.get("source"),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                let target = resolve_step_path_obj(
+                    step.get("target"),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                let force = step.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("post_install symlink mkdir failed: {}", e)
+                    })?;
+                }
+                if fs::symlink_metadata(&target).is_ok() {
+                    if force {
+                        let _ = fs::remove_file(&target);
+                    } else {
+                        continue;
+                    }
+                }
+                symlink(&source, &target).map_err(|e| {
+                    format!(
+                        "post_install symlink {} -> {} failed: {}",
+                        target.display(),
+                        source.display(),
+                        e
+                    )
+                })?;
+            }
+            "copy" => {
+                let source = resolve_step_path_obj(
+                    step.get("source"),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                let target = resolve_step_path_obj(
+                    step.get("target"),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                if source.exists() {
+                    copy_entry_preserving_symlinks(&source, &target)?;
+                }
+            }
+            "touch" => {
+                let target = resolve_step_path_obj(
+                    step.get("path").or_else(|| step.get("target")),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("post_install touch mkdir failed: {}", e))?;
+                }
+                if !target.exists() {
+                    fs::File::create(&target)
+                        .map_err(|e| format!("post_install touch failed: {}", e))?;
+                }
+            }
+            "set_permissions" => {
+                let target = resolve_step_path_obj(
+                    step.get("path").or_else(|| step.get("target")),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                if let Some(mode_val) = step.get("mode").or_else(|| step.get("permissions")) {
+                    let mode_u32 = match mode_val {
+                        toml::Value::Integer(i) => Some(*i as u32),
+                        toml::Value::String(s) => {
+                            u32::from_str_radix(s.trim_start_matches("0o"), 8).ok()
+                        }
+                        _ => None,
+                    };
+                    if let (Some(m), Ok(meta_fs)) = (mode_u32, fs::metadata(&target)) {
+                        let mut perms = meta_fs.permissions();
+                        perms.set_mode(m);
+                        let _ = fs::set_permissions(&target, perms);
+                    }
+                }
+            }
+            "remove" => {
+                let target = resolve_step_path_obj(
+                    step.get("path").or_else(|| step.get("target")),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    if m.is_dir() && !m.file_type().is_symlink() {
+                        let _ = fs::remove_dir_all(&target);
+                    } else {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+            }
+            "link_children" => {
+                let source = resolve_step_path_obj(
+                    step.get("source"),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                let target = resolve_step_path_obj(
+                    step.get("target"),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                if source.is_dir() {
+                    fs::create_dir_all(&target)
+                        .map_err(|e| format!("post_install link_children mkdir failed: {}", e))?;
+                    if let Ok(entries) = fs::read_dir(&source) {
+                        for entry in entries.flatten() {
+                            let sp = entry.path();
+                            let dp = target.join(entry.file_name());
+                            let _ = fs::remove_file(&dp);
+                            symlink(&sp, &dp).map_err(|e| {
+                                format!("post_install link_children symlink failed: {}", e)
+                            })?;
+                        }
+                    }
+                }
+            }
+            "run" => {
+                let cmd_path = resolve_step_path_obj(
+                    step.get("command"),
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                )?;
+                // Only run binaries strictly inside this package's install root or prefix/bin
+                if !(cmd_path.starts_with(install_root_abs)
+                    || cmd_path.starts_with(prefix.join("bin")))
+                {
+                    return Err(format!(
+                        "Refusing post_install run command outside package prefix: {}",
+                        cmd_path.display()
+                    ));
+                }
+                if cmd_path.exists() {
+                    let mut raw_args = Vec::new();
+                    if let Some(toml::Value::Array(arr)) = step.get("args") {
+                        for a in arr {
+                            if let Some(s) = a.as_str() {
+                                let expanded = expand_post_install_template(
+                                    s,
+                                    prefix,
+                                    pkg_name,
+                                    install_root_abs,
+                                );
+                                raw_args.push(expanded.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                    let status = Command::new(&cmd_path)
+                        .args(&raw_args)
+                        .status()
+                        .map_err(|e| {
+                            format!("post_install run {} failed: {}", cmd_path.display(), e)
+                        })?;
+                    if !status.success() {
+                        return Err(format!(
+                            "post_install command {} exited with {}",
+                            cmd_path.display(),
+                            status
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Builds a `RelocationContext` using currently cached dependency roots plus any pending nodes.
+pub fn build_relocation_context(
+    prefix_abs: &Path,
+    self_name: &str,
+    self_pkg_ver: &str,
+    self_root_abs: &Path,
+    cache: &UpdateCache,
+) -> RelocationContext {
+    let mut dep_roots_abs = HashMap::new();
+    let mut dep_opt_abs = HashMap::new();
+
+    for app in &cache.apps {
+        if app.managed && app.package_type == PackageType::Tool {
+            let lower = app.name.to_lowercase();
+            if let Some(ref root_rel) = app.install_root {
+                dep_roots_abs.insert(lower.clone(), prefix_abs.join(root_rel));
+            }
+            dep_opt_abs.insert(lower, prefix_abs.join("opt").join(&app.name));
+        }
+    }
+
+    RelocationContext {
+        prefix_abs: prefix_abs.to_path_buf(),
+        self_name: self_name.to_string(),
+        self_pkg_ver: self_pkg_ver.to_string(),
+        self_root_abs: self_root_abs.to_path_buf(),
+        dep_roots_abs,
+        dep_opt_abs,
+    }
+}
+
+/// Installs an extracted & relocated bottle root into `prefix` with pre-flight collision checks,
+/// atomic directory swaps + rollback, quarantine stripping, `opt/` symlink, and `post_install_steps`.
+pub fn install_extracted_bottle_to_prefix(
+    bottle_root: &Path,
+    recipe: &Recipe,
+    pkg_version: &str,
+    cellar: &str,
+    is_requested: bool,
+    prefix: &Path,
+    cache: &UpdateCache,
+) -> Result<InstalledToolRecord, String> {
+    let is_keg_only = recipe.is_keg_only();
+    let kind = classify_bottle_root(bottle_root, is_requested, is_keg_only);
+    let link_overwrite = recipe
+        .homebrew_formula
+        .as_ref()
+        .map(|m| m.link_overwrite.as_slice())
+        .unwrap_or(&[]);
+
+    let install_root_rel = match kind {
+        BottleKind::LibraryDep => format!("deps/{}/{}", recipe.name, pkg_version),
+        BottleKind::CliTool | BottleKind::KegOnlyTool => {
+            format!("pkg/{}/{}", recipe.name, pkg_version)
+        }
+    };
+    let install_root_abs = prefix.join(&install_root_rel);
+
+    let exposed_rel_paths = collect_exposed_rel_paths(bottle_root, kind);
+    check_preflight_file_collisions(
+        &exposed_rel_paths,
+        &recipe.name,
+        link_overwrite,
+        prefix,
+        cache,
+    )?;
+
+    // Relocate Mach-O binaries & text placeholders before moving files into place
+    let mut ctx = build_relocation_context(prefix, &recipe.name, pkg_version, &install_root_abs, cache);
+    if let Some(ref meta) = recipe.homebrew_formula {
+        for dep in &meta.dependencies.runtime {
+            let lower = dep.to_lowercase();
+            ctx.dep_opt_abs
+                .entry(lower)
+                .or_insert_with(|| prefix.join("opt").join(dep));
+        }
+    }
+    relocate_bottle_contents(bottle_root, cellar, &ctx)?;
+
+    // Strip quarantine on staged bottle
+    if recipe.quarantine_strip {
+        let _ = local::remove_quarantine(bottle_root);
+    }
+
+    // Install private root (`deps/<name>/<ver>` or `pkg/<name>/<ver>`) atomically
+    let private_subdirs: &[&str] = match kind {
+        BottleKind::LibraryDep | BottleKind::KegOnlyTool => {
+            &["bin", "sbin", "lib", "include", "share", "libexec", "Frameworks", "etc"]
+        }
+        BottleKind::CliTool => &["lib", "include", "libexec", "Frameworks"],
+    };
+
+    let has_private_content = private_subdirs
+        .iter()
+        .any(|s| bottle_root.join(s).exists())
+        || kind != BottleKind::CliTool;
+
+    let backup_root = if install_root_abs.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak = install_root_abs.with_file_name(format!("{}.rpm-bak-{}", pkg_version, ts));
+        fs::rename(&install_root_abs, &bak)
+            .map_err(|e| format!("Failed backing up {}: {}", install_root_abs.display(), e))?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    let copy_private = (|| -> Result<(), String> {
+        if has_private_content {
+            fs::create_dir_all(&install_root_abs).map_err(|e| {
+                format!(
+                    "Failed creating install root {}: {}",
+                    install_root_abs.display(),
+                    e
+                )
+            })?;
+            for sub in private_subdirs {
+                let src_sub = bottle_root.join(sub);
+                if src_sub.is_dir() {
+                    copy_dir_recursive_overwrite(&src_sub, &install_root_abs.join(sub))?;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = copy_private {
+        let _ = fs::remove_dir_all(&install_root_abs);
+        if let Some(ref bak) = backup_root {
+            let _ = fs::rename(bak, &install_root_abs);
+        }
+        return Err(err);
+    }
+
+    // Copy exposed files (`bin/`, `sbin/`, `share/`) with per-file rollback on failure
+    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let exposed_res = (|| -> Result<(), String> {
+        for rel in &exposed_rel_paths {
+            let src = bottle_root.join(rel);
+            let dst = prefix.join(rel);
+            let bak_opt = if fs::symlink_metadata(&dst).is_ok() {
+                let bak = dst.with_extension(format!("rpm-bak-{}", std::process::id()));
+                fs::rename(&dst, &bak)
+                    .map_err(|e| format!("Failed backing up {}: {}", dst.display(), e))?;
+                Some(bak)
+            } else {
+                None
+            };
+            backups.push((dst.clone(), bak_opt));
+            copy_exposed_entry_with_symlink_rewrite(
+                &src,
+                &dst,
+                rel,
+                bottle_root,
+                &install_root_rel,
+                &ctx,
+            )?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = exposed_res {
+        for (dst, bak_opt) in backups.into_iter().rev() {
+            let _ = fs::remove_file(&dst);
+            if let Some(bak) = bak_opt {
+                let _ = fs::rename(bak, &dst);
+            }
+        }
+        let _ = fs::remove_dir_all(&install_root_abs);
+        if let Some(ref bak) = backup_root {
+            let _ = fs::rename(bak, &install_root_abs);
+        }
+        return Err(err);
+    }
+
+    // Remove per-file and root backups after success
+    for (_, bak_opt) in backups {
+        if let Some(bak) = bak_opt {
+            let _ = fs::remove_file(bak);
+        }
+    }
+    if let Some(bak) = backup_root {
+        let _ = fs::remove_dir_all(bak);
+    }
+
+    // Pacman-style etc/ config copy (never clobber user edits; skip bash_completion.d)
+    let prev_configs = cache
+        .find_by_type(&recipe.name, PackageType::Tool)
+        .map(|a| &a.config_files);
+    let config_files = copy_etc_configs_tracked(bottle_root, prefix, prev_configs)?;
+
+    // Create/update opt/<name> symlink if private root exists
+    let recorded_root = if has_private_content {
+        update_opt_symlink(prefix, &recipe.name, &install_root_rel)?;
+        Some(install_root_rel)
+    } else {
+        None
+    };
+
+    // Strip quarantine at final destinations
+    if recipe.quarantine_strip {
+        if install_root_abs.exists() {
+            let _ = local::remove_quarantine(&install_root_abs);
+        }
+        for rel in &exposed_rel_paths {
+            let p = prefix.join(rel);
+            if fs::symlink_metadata(&p)
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = local::remove_quarantine(&p);
+            }
+        }
+    }
+
+    // Execute declarative post_install_steps
+    if let Some(ref meta) = recipe.homebrew_formula {
+        if !meta.post_install_steps.is_empty() {
+            run_post_install_steps(meta, &recipe.name, prefix, &install_root_abs)?;
+        }
+    }
+
+    Ok(InstalledToolRecord {
+        install_root_rel: recorded_root,
+        installed_files: exposed_rel_paths,
+        config_files,
+        is_library_dep: kind == BottleKind::LibraryDep,
+        keg_only: is_keg_only,
+    })
+}
+
+/// Promotes an auto-installed dependency to `installed_on_request = true` without re-downloading.
+pub fn promote_dependency(cache: &mut UpdateCache, name: &str) -> bool {
+    if let Some(entry) = cache.find_by_type_mut(name, PackageType::Tool) {
+        if entry.managed && !entry.installed_on_request {
+            entry.installed_on_request = true;
+            cache.touch();
+            return true;
+        }
+    }
+    false
+}
+
+/// Adds `parent` to `dep_name`'s `required_by` list if not already present.
+pub fn record_dependency_edge(cache: &mut UpdateCache, dep_name: &str, parent: &str) {
+    if let Some(entry) = cache.find_by_type_mut(dep_name, PackageType::Tool) {
+        if !entry
+            .required_by
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(parent))
+        {
+            entry.required_by.push(parent.to_string());
+            cache.touch();
+        }
+    }
+}
+
+fn prune_empty_parent_dirs(path: &Path, stop_at: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == stop_at || !dir.starts_with(stop_at) {
+            break;
+        }
+        // Keep top-level bin/ and sbin/ (registered in /etc/paths.d/rpm),
+        // but prune empty deps/, pkg/, opt/, share/, etc/, var/ directories.
+        if dir.parent() == Some(stop_at) {
+            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "bin" | "sbin") {
+                break;
+            }
+        }
+        if fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
+            let _ = fs::remove_dir(dir);
+            cur = dir.parent();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Removes stale exposed files dropped in a tool upgrade and prunes the superseded
+/// `pkg/<name>/<old_ver>` directory (library deps in `deps/` remain version-isolated).
+pub fn cleanup_superseded_tool_install(
+    prev: &CachedApp,
+    new_record: &InstalledToolRecord,
+    prefix: &Path,
+) {
+    for old_rel in &prev.installed_files {
+        if !new_record.installed_files.iter().any(|n| n == old_rel) {
+            let p = prefix.join(old_rel);
+            if fs::symlink_metadata(&p).is_ok() {
+                let _ = fs::remove_file(&p);
+                prune_empty_parent_dirs(&p, prefix);
+            }
+        }
+    }
+
+    if !prev.is_library_dep {
+        if let Some(ref old_root) = prev.install_root {
+            if Some(old_root) != new_record.install_root_rel.as_ref() {
+                let old_abs = prefix.join(old_root);
+                if old_abs.exists() {
+                    let _ = fs::remove_dir_all(&old_abs);
+                    prune_empty_parent_dirs(&old_abs, prefix);
+                }
+            }
+        }
+    }
+}
+
+fn remove_tool_files_and_cache(
+    entry: &CachedApp,
+    prefix: &Path,
+    cache: &mut UpdateCache,
+    recipes_dir: &Path,
+) {
+    for rel in &entry.installed_files {
+        let p = prefix.join(rel);
+        if fs::symlink_metadata(&p).is_ok() {
+            let _ = fs::remove_file(&p);
+            prune_empty_parent_dirs(&p, prefix);
+        }
+    }
+
+    for (rel, orig_hash) in &entry.config_files {
+        let p = prefix.join(rel);
+        if fs::symlink_metadata(&p).is_ok() {
+            let matches_orig = !orig_hash.is_empty()
+                && sha256_file(&p).ok().as_deref() == Some(orig_hash.as_str());
+            if matches_orig {
+                let _ = fs::remove_file(&p);
+                prune_empty_parent_dirs(&p, prefix);
+            } else {
+                println!(
+                    "  \x1b[90mPreserved modified config: {}\x1b[0m",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    if let Some(ref root_rel) = entry.install_root {
+        let root_abs = prefix.join(root_rel);
+        if root_abs.exists() {
+            let _ = fs::remove_dir_all(&root_abs);
+            prune_empty_parent_dirs(&root_abs, prefix);
+        }
+        let opt_link = prefix.join("opt").join(&entry.name);
+        if let Ok(target) = fs::read_link(&opt_link) {
+            if target == PathBuf::from("..").join(root_rel) || target == root_abs {
+                let _ = fs::remove_file(&opt_link);
+                prune_empty_parent_dirs(&opt_link, prefix);
+            }
+        }
+    }
+
+    // Remove auto-generated formula recipe under recipes/homebrew/formula/
+    let hb_recipe = recipes_dir
+        .join("homebrew")
+        .join("formula")
+        .join(format!("{}.toml", entry.name.to_lowercase()));
+    if hb_recipe.exists() {
+        let _ = fs::remove_file(hb_recipe);
+    }
+
+    let name_removed = entry.name.clone();
+    cache.remove_by_type(&name_removed, PackageType::Tool);
+
+    for other in &mut cache.apps {
+        other
+            .required_by
+            .retain(|r| !r.eq_ignore_ascii_case(&name_removed));
+    }
+    cache.touch();
+}
+
+/// Uninstalls a managed CLI tool under `prefix`, refusing if other tools depend on it,
+/// and cascading removal of any orphaned dependencies (`installed_on_request == false && required_by.is_empty()`).
+/// Returns the names of auto-cleaned orphaned dependencies.
+pub fn uninstall_tool_in_prefix(
+    name: &str,
+    prefix: &Path,
+    cache: &mut UpdateCache,
+    recipes_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let entry = cache
+        .find_by_type(name, PackageType::Tool)
+        .filter(|a| a.managed)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Tool '{}' is not installed as an rpm-managed tool.",
+                name
+            )
+        })?;
+
+    if !entry.required_by.is_empty() {
+        return Err(format!(
+            "Cannot uninstall '{}' because it is required by: {}",
+            entry.name,
+            entry.required_by.join(", ")
+        ));
+    }
+
+    remove_tool_files_and_cache(&entry, prefix, cache, recipes_dir);
+
+    // Cascading orphan cleanup
+    let mut auto_cleaned = Vec::new();
+    loop {
+        let orphans = cache.orphaned_dependencies();
+        if orphans.is_empty() {
+            break;
+        }
+        for orphan in orphans {
+            remove_tool_files_and_cache(&orphan, prefix, cache, recipes_dir);
+            auto_cleaned.push(orphan.name);
+        }
+    }
+
+    Ok(auto_cleaned)
+}
+
+/// Convenience wrapper for uninstalling a managed CLI tool from the active `tool_prefix()`.
+pub fn uninstall_tool(name: &str) -> Result<Vec<String>, String> {
+    let mut cache = cache::load_cache_or_empty()?;
+    let prefix = paths::tool_prefix_abs();
+    let recipes_dir = paths::recipes_dir();
+    let cleaned = uninstall_tool_in_prefix(name, &prefix, &mut cache, &recipes_dir)?;
+    cache::save_cache(&cache)?;
+    println!("  \x1b[32m✓\x1b[0m {} uninstalled.", name);
+    if !cleaned.is_empty() {
+        println!(
+            "  \x1b[90mAuto-removed unused dependencies: {}\x1b[0m",
+            cleaned.join(", ")
+        );
+    }
+    Ok(cleaned)
+}
+
+/// Performs post-upgrade orphan cleanup on `cache` under the active `tool_prefix()`.
+pub fn cleanup_orphaned_dependencies_in_prefix(
+    prefix: &Path,
+    cache: &mut UpdateCache,
+    recipes_dir: &Path,
+) -> Vec<String> {
+    let mut auto_cleaned = Vec::new();
+    loop {
+        let orphans = cache.orphaned_dependencies();
+        if orphans.is_empty() {
+            break;
+        }
+        for orphan in orphans {
+            remove_tool_files_and_cache(&orphan, prefix, cache, recipes_dir);
+            auto_cleaned.push(orphan.name);
+        }
+    }
+    auto_cleaned
+}
+
+/// High-level helper used by `installer.rs`: extracts a downloaded bottle tarball in staging,
+/// installs it into `tool_prefix_abs()`, and updates `cache.toml`.
+pub fn install_tool_archive_to_system(
+    archive_path: &Path,
+    recipe: &Recipe,
+    pkg_version: &str,
+    cellar: &str,
+    download_url: &str,
+    sha256: String,
+    is_requested: bool,
+    required_by: &[String],
+) -> Result<(), String> {
+    let extract_root = paths::staging_dir().join(format!(
+        "extract-tool-{}-{}",
+        recipe.name,
+        std::process::id()
+    ));
+
+    let res = (|| -> Result<(), String> {
+        let bottle_root =
+            extract_bottle_tarball(archive_path, &extract_root, &recipe.name, pkg_version)?;
+        let mut cache = cache::load_cache_or_empty()?;
+        let prev = cache.find_by_type(&recipe.name, PackageType::Tool).cloned();
+
+        let effective_requested = is_requested
+            || prev
+                .as_ref()
+                .map(|p| p.managed && p.installed_on_request)
+                .unwrap_or(false);
+
+        let prefix = paths::tool_prefix_abs();
+        let record = install_extracted_bottle_to_prefix(
+            &bottle_root,
+            recipe,
+            pkg_version,
+            cellar,
+            effective_requested,
+            &prefix,
+            &cache,
+        )?;
+
+        if let Some(ref prev_entry) = prev {
+            if prev_entry.managed {
+                cleanup_superseded_tool_install(prev_entry, &record, &prefix);
+            }
+        }
+
+        let mut merged_required_by = prev
+            .as_ref()
+            .map(|p| p.required_by.clone())
+            .unwrap_or_default();
+        for req in required_by {
+            if !merged_required_by
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(req))
+            {
+                merged_required_by.push(req.clone());
+            }
+        }
+
+        let rebuild = recipe
+            .homebrew_formula
+            .as_ref()
+            .and_then(|f| f.bottle.as_ref())
+            .map(|b| b.rebuild)
+            .unwrap_or(0);
+
+        cache.upsert_by_type(CachedApp {
+            name: recipe.name.clone(),
+            package_type: PackageType::Tool,
+            local_version: pkg_version.to_string(),
+            remote_version: pkg_version.to_string(),
+            download_url: download_url.to_string(),
+            update_available: false,
+            managed: true,
+            sha256: Some(sha256),
+            installed_files: record.installed_files,
+            install_root: record.install_root_rel,
+            installed_on_request: effective_requested,
+            required_by: merged_required_by,
+            is_library_dep: record.is_library_dep,
+            keg_only: record.keg_only,
+            bottle_rebuild: rebuild,
+            config_files: record.config_files,
+        });
+        cache::save_cache(&cache)?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&extract_root);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formula::parse_formula_json_value;
+
+    fn make_tool_recipe(name: &str, keg_only: bool, conflicts: Vec<&str>) -> Recipe {
+        let val = serde_json::json!({
+            "name": name,
+            "full_name": name,
+            "versions": { "stable": "1.0.0", "bottle": true },
+            "keg_only": keg_only,
+            "conflicts_with": conflicts,
+            "bottle": {
+                "stable": {
+                    "rebuild": 0,
+                    "root_url": "https://ghcr.io/v2/homebrew/core",
+                    "files": {
+                        "all": {
+                            "cellar": ":any",
+                            "url": format!("https://ghcr.io/v2/homebrew/core/{}/blobs/sha256:aa", name),
+                            "sha256": "aa"
+                        }
+                    }
+                }
+            }
+        });
+        parse_formula_json_value(&val).unwrap()
+    }
+
+    #[test]
+    fn test_parse_otool_l_output() {
+        let sample = r#"
+/tmp/libfoo.1.dylib:
+Load command 0
+      cmd LC_SEGMENT_64
+  cmdsize 72
+Load command 1
+          cmd LC_ID_DYLIB
+      cmdsize 80
+         name @@HOMEBREW_PREFIX@@/opt/libfoo/lib/libfoo.1.dylib (offset 24)
+   time stamp 2 Wed Dec 31 19:00:02 1969
+Load command 2
+          cmd LC_LOAD_DYLIB
+      cmdsize 88
+         name @@HOMEBREW_PREFIX@@/opt/oniguruma/lib/libonig.5.dylib (offset 24)
+Load command 3
+          cmd LC_LOAD_WEAK_DYLIB
+      cmdsize 64
+         name /opt/homebrew/Cellar/zlib/1.3/lib/libz.1.dylib (offset 24)
+Load command 4
+          cmd LC_REEXPORT_DYLIB
+      cmdsize 64
+         name @@HOMEBREW_CELLAR@@/libfoo/1.0.0/lib/libbar.1.dylib (offset 24)
+Load command 5
+          cmd LC_RPATH
+      cmdsize 48
+         path @@HOMEBREW_PREFIX@@/lib (offset 12)
+"#;
+        let parsed = parse_otool_l_output(sample);
+        assert_eq!(
+            parsed.id.as_deref(),
+            Some("@@HOMEBREW_PREFIX@@/opt/libfoo/lib/libfoo.1.dylib")
+        );
+        assert_eq!(
+            parsed.dylibs,
+            vec![
+                "@@HOMEBREW_PREFIX@@/opt/oniguruma/lib/libonig.5.dylib",
+                "/opt/homebrew/Cellar/zlib/1.3/lib/libz.1.dylib",
+                "@@HOMEBREW_CELLAR@@/libfoo/1.0.0/lib/libbar.1.dylib",
+            ]
+        );
+        assert_eq!(parsed.rpaths, vec!["@@HOMEBREW_PREFIX@@/lib"]);
+    }
+
+    #[test]
+    fn test_compute_relocated_path_variants() {
+        let mut dep_roots = HashMap::new();
+        dep_roots.insert(
+            "oniguruma".to_string(),
+            PathBuf::from("/opt/rpm/deps/oniguruma/6.9.9"),
+        );
+        let mut dep_opt = HashMap::new();
+        dep_opt.insert(
+            "oniguruma".to_string(),
+            PathBuf::from("/opt/rpm/opt/oniguruma"),
+        );
+
+        let ctx = RelocationContext {
+            prefix_abs: PathBuf::from("/opt/rpm"),
+            self_name: "jq".to_string(),
+            self_pkg_ver: "1.7.1".to_string(),
+            self_root_abs: PathBuf::from("/opt/rpm/pkg/jq/1.7.1"),
+            dep_roots_abs: dep_roots,
+            dep_opt_abs: dep_opt,
+        };
+
+        assert_eq!(
+            compute_relocated_path(
+                "@@HOMEBREW_PREFIX@@/opt/oniguruma/lib/libonig.5.dylib",
+                &ctx,
+                false
+            )
+            .as_deref(),
+            Some("/opt/rpm/deps/oniguruma/6.9.9/lib/libonig.5.dylib")
+        );
+        assert_eq!(
+            compute_relocated_path(
+                "@@HOMEBREW_PREFIX@@/opt/oniguruma/lib/libonig.5.dylib",
+                &ctx,
+                true
+            )
+            .as_deref(),
+            Some("/opt/rpm/opt/oniguruma/lib/libonig.5.dylib")
+        );
+        assert_eq!(
+            compute_relocated_path(
+                "@@HOMEBREW_CELLAR@@/jq/1.7.1/lib/libjq.1.dylib",
+                &ctx,
+                false
+            )
+            .as_deref(),
+            Some("/opt/rpm/pkg/jq/1.7.1/lib/libjq.1.dylib")
+        );
+        assert_eq!(
+            compute_relocated_path(
+                "/opt/homebrew/opt/oniguruma/lib/libonig.5.dylib",
+                &ctx,
+                false
+            )
+            .as_deref(),
+            Some("/opt/rpm/deps/oniguruma/6.9.9/lib/libonig.5.dylib")
+        );
+        assert_eq!(
+            compute_relocated_path("/usr/lib/libSystem.B.dylib", &ctx, false),
+            None
+        );
+    }
+
+    #[test]
+    fn test_real_macho_relocation_codesign_and_execution() {
+        if Command::new("cc").arg("--version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("pfx");
+        let dep_lib_dir = prefix.join("deps/libdemo/1.0/lib");
+        let tool_bin_dir = prefix.join("pkg/democli/1.0/bin");
+        fs::create_dir_all(&dep_lib_dir).unwrap();
+        fs::create_dir_all(&tool_bin_dir).unwrap();
+
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("demo.c"),
+            "int demo_val(void) { return 42; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("main.c"),
+            "extern int demo_val(void); int main(void) { return demo_val() == 42 ? 0 : 1; }\n",
+        )
+        .unwrap();
+
+        let dylib_path = dep_lib_dir.join("libdemo.dylib");
+        let bin_path = tool_bin_dir.join("democli");
+
+        // Build dylib with hardcoded Homebrew opt path and headerpad
+        let s1 = Command::new("cc")
+            .args([
+                "-shared",
+                "-Wl,-headerpad_max_install_names",
+                "-install_name",
+                "/opt/homebrew/opt/libdemo/lib/libdemo.dylib",
+                "-o",
+                dylib_path.to_str().unwrap(),
+                src_dir.join("demo.c").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(s1.success());
+
+        // Link binary against the placeholder dylib path
+        let s2 = Command::new("cc")
+            .args([
+                "-Wl,-headerpad_max_install_names",
+                "-o",
+                bin_path.to_str().unwrap(),
+                src_dir.join("main.c").to_str().unwrap(),
+                dylib_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(s2.success());
+
+        assert!(is_macho_file(&dylib_path));
+        assert!(is_macho_file(&bin_path));
+
+        // Make binary read-only (0o555) like real Homebrew bottles
+        let mut perms = fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&bin_path, perms).unwrap();
+
+        let mut dep_roots = HashMap::new();
+        dep_roots.insert(
+            "libdemo".to_string(),
+            prefix.join("deps/libdemo/1.0"),
+        );
+        let ctx_dep = RelocationContext {
+            prefix_abs: prefix.clone(),
+            self_name: "libdemo".to_string(),
+            self_pkg_ver: "1.0".to_string(),
+            self_root_abs: prefix.join("deps/libdemo/1.0"),
+            dep_roots_abs: HashMap::new(),
+            dep_opt_abs: HashMap::new(),
+        };
+        assert!(relocate_macho_file(&dylib_path, &ctx_dep).unwrap());
+
+        let ctx_bin = RelocationContext {
+            prefix_abs: prefix.clone(),
+            self_name: "democli".to_string(),
+            self_pkg_ver: "1.0".to_string(),
+            self_root_abs: prefix.join("pkg/democli/1.0"),
+            dep_roots_abs: dep_roots,
+            dep_opt_abs: HashMap::new(),
+        };
+        assert!(relocate_macho_file(&bin_path, &ctx_bin).unwrap());
+
+        // Permissions preserved
+        assert_eq!(
+            fs::metadata(&bin_path).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+
+        // Verify otool -l shows rewritten path and no remaining /opt/homebrew or @@HOMEBREW_ paths
+        let otool_after = Command::new("otool")
+            .args(["-l", bin_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let otool_str = String::from_utf8_lossy(&otool_after.stdout);
+        assert!(otool_str.contains(dylib_path.to_str().unwrap()));
+        assert!(!otool_str.contains("/opt/homebrew/"));
+        assert!(!otool_str.contains("@@HOMEBREW_"));
+
+        // Verify codesign & execute relocated binary!
+        let verify = Command::new("codesign")
+            .args(["--verify", bin_path.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(verify.success());
+
+        let run = Command::new(&bin_path).status().unwrap();
+        assert!(run.success());
+    }
+
+    #[test]
+    fn test_bottle_classification_and_text_relocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_bottle = tmp.path().join("onig/6.9.9");
+        fs::create_dir_all(lib_bottle.join("lib")).unwrap();
+        fs::create_dir_all(lib_bottle.join("bin")).unwrap();
+        fs::write(lib_bottle.join("lib/libonig.5.dylib"), b"fake").unwrap();
+        fs::write(
+            lib_bottle.join("bin/onig-config"),
+            "#!/bin/sh\necho @@HOMEBREW_PREFIX@@/lib\n",
+        )
+        .unwrap();
+
+        // Read-only script (0o444)
+        let mut p = fs::metadata(lib_bottle.join("bin/onig-config"))
+            .unwrap()
+            .permissions();
+        p.set_mode(0o444);
+        fs::set_permissions(lib_bottle.join("bin/onig-config"), p).unwrap();
+
+        assert_eq!(
+            classify_bottle_root(&lib_bottle, true, false),
+            BottleKind::LibraryDep
+        );
+        assert_eq!(
+            classify_bottle_root(&lib_bottle, true, true),
+            BottleKind::KegOnlyTool
+        );
+
+        let cli_bottle = tmp.path().join("jq/1.7.1");
+        fs::create_dir_all(cli_bottle.join("bin")).unwrap();
+        fs::write(cli_bottle.join("bin/jq"), b"binary").unwrap();
+        assert_eq!(
+            classify_bottle_root(&cli_bottle, true, false),
+            BottleKind::CliTool
+        );
+
+        // Text relocation on read-only script
+        let ctx = RelocationContext {
+            prefix_abs: PathBuf::from("/opt/rpm"),
+            self_name: "oniguruma".to_string(),
+            self_pkg_ver: "6.9.9".to_string(),
+            self_root_abs: PathBuf::from("/opt/rpm/deps/oniguruma/6.9.9"),
+            dep_roots_abs: HashMap::new(),
+            dep_opt_abs: HashMap::new(),
+        };
+        relocate_bottle_contents(&lib_bottle, ":any", &ctx).unwrap();
+        let script = fs::read_to_string(lib_bottle.join("bin/onig-config")).unwrap();
+        assert_eq!(script, "#!/bin/sh\necho /opt/rpm/lib\n");
+    }
+
+    #[test]
+    fn test_tarball_install_collisions_promotion_and_cascading_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let recipes_dir = tmp.path().join("recipes");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::create_dir_all(recipes_dir.join("homebrew/formula")).unwrap();
+
+        // 1. Unmanaged collision check
+        fs::write(prefix.join("bin/jq"), b"user custom jq").unwrap();
+        let jq_stage = tmp.path().join("stage_jq/jq/1.7.1");
+        fs::create_dir_all(jq_stage.join("bin")).unwrap();
+        fs::write(jq_stage.join("bin/jq"), b"brew jq").unwrap();
+
+        let jq_rec = make_tool_recipe("jq", false, vec![]);
+        let mut cache = UpdateCache::new(vec![]);
+        let err = install_extracted_bottle_to_prefix(
+            &jq_stage,
+            &jq_rec,
+            "1.7.1",
+            ":any",
+            true,
+            &prefix,
+            &cache,
+        )
+        .unwrap_err();
+        assert!(err.contains("unmanaged file"));
+
+        // Remove unmanaged blocker, install dependency `oniguruma` then `jq`
+        fs::remove_file(prefix.join("bin/jq")).unwrap();
+
+        let onig_stage = tmp.path().join("stage_onig/oniguruma/6.9.9");
+        fs::create_dir_all(onig_stage.join("lib")).unwrap();
+        fs::create_dir_all(onig_stage.join("bin")).unwrap();
+        fs::write(onig_stage.join("lib/libonig.5.dylib"), b"dylib").unwrap();
+        fs::write(onig_stage.join("bin/onig-config"), b"cfg").unwrap();
+
+        let onig_rec = make_tool_recipe("oniguruma", false, vec![]);
+        let onig_installed = install_extracted_bottle_to_prefix(
+            &onig_stage,
+            &onig_rec,
+            "6.9.9",
+            ":any",
+            false,
+            &prefix,
+            &cache,
+        )
+        .unwrap();
+        assert!(onig_installed.is_library_dep);
+        assert!(onig_installed.installed_files.is_empty());
+        assert!(!prefix.join("bin/onig-config").exists());
+        assert!(prefix.join("deps/oniguruma/6.9.9/lib/libonig.5.dylib").exists());
+        assert!(prefix.join("opt/oniguruma").is_symlink());
+
+        cache.upsert_by_type(CachedApp {
+            name: "oniguruma".to_string(),
+            package_type: PackageType::Tool,
+            local_version: "6.9.9".to_string(),
+            remote_version: "6.9.9".to_string(),
+            managed: true,
+            install_root: onig_installed.install_root_rel,
+            installed_on_request: false,
+            required_by: vec!["jq".to_string()],
+            is_library_dep: true,
+            ..Default::default()
+        });
+
+        // Create a real tar.gz archive for jq and test extract_bottle_tarball
+        let tar_src = tmp.path().join("tar_src");
+        fs::create_dir_all(tar_src.join("jq/1.7.1/bin")).unwrap();
+        fs::create_dir_all(tar_src.join("jq/1.7.1/share/man/man1")).unwrap();
+        fs::create_dir_all(tar_src.join("jq/1.7.1/etc")).unwrap();
+        fs::write(tar_src.join("jq/1.7.1/bin/jq"), b"jq binary").unwrap();
+        fs::write(tar_src.join("jq/1.7.1/share/man/man1/jq.1"), b"manpage").unwrap();
+        fs::write(tar_src.join("jq/1.7.1/etc/jq.conf"), b"default=1").unwrap();
+
+        let tarball = tmp.path().join("jq-1.7.1.tar.gz");
+        let t_status = Command::new("tar")
+            .args([
+                "-czf",
+                tarball.to_str().unwrap(),
+                "-C",
+                tar_src.to_str().unwrap(),
+                "jq",
+            ])
+            .status()
+            .unwrap();
+        assert!(t_status.success());
+
+        let extracted = extract_bottle_tarball(
+            &tarball,
+            &tmp.path().join("extracted"),
+            "jq",
+            "1.7.1",
+        )
+        .unwrap();
+
+        let jq_installed = install_extracted_bottle_to_prefix(
+            &extracted,
+            &jq_rec,
+            "1.7.1",
+            ":any",
+            true,
+            &prefix,
+            &cache,
+        )
+        .unwrap();
+        assert!(!jq_installed.is_library_dep);
+        assert!(prefix.join("bin/jq").exists());
+        assert!(prefix.join("share/man/man1/jq.1").exists());
+        assert_eq!(
+            fs::read_to_string(prefix.join("etc/jq.conf")).unwrap(),
+            "default=1"
+        );
+
+        // User edits etc/jq.conf -> reinstall must preserve user edit
+        fs::write(prefix.join("etc/jq.conf"), b"user=custom").unwrap();
+        cache.upsert_by_type(CachedApp {
+            name: "jq".to_string(),
+            package_type: PackageType::Tool,
+            local_version: "1.7.1".to_string(),
+            remote_version: "1.7.1".to_string(),
+            managed: true,
+            installed_files: jq_installed.installed_files.clone(),
+            ..Default::default()
+        });
+        install_extracted_bottle_to_prefix(
+            &extracted,
+            &jq_rec,
+            "1.7.1",
+            ":any",
+            true,
+            &prefix,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(prefix.join("etc/jq.conf")).unwrap(),
+            "user=custom"
+        );
+
+        // Inter-tool file collision refused unless link_overwrite allows it
+        let evil_rec = make_tool_recipe("evil-jq", false, vec![]);
+        let col_err = check_preflight_file_collisions(
+            &["bin/jq".to_string()],
+            "evil-jq",
+            &[],
+            &prefix,
+            &cache,
+        )
+        .unwrap_err();
+        assert!(col_err.contains("already owned by rpm-managed tool 'jq'"));
+        assert!(check_preflight_file_collisions(
+            &["bin/jq".to_string()],
+            evil_rec.name.as_str(),
+            &["bin/jq".to_string()],
+            &prefix,
+            &cache,
+        )
+        .is_ok());
+
+        // Cannot uninstall oniguruma while jq depends on it
+        let dep_err =
+            uninstall_tool_in_prefix("oniguruma", &prefix, &mut cache, &recipes_dir).unwrap_err();
+        assert!(dep_err.contains("required by: jq"));
+
+        // Uninstalling jq cascades and auto-cleans orphaned oniguruma + formula recipe
+        fs::write(recipes_dir.join("homebrew/formula/jq.toml"), "name = \"jq\"").unwrap();
+        let cleaned =
+            uninstall_tool_in_prefix("jq", &prefix, &mut cache, &recipes_dir).unwrap();
+        assert_eq!(cleaned, vec!["oniguruma"]);
+        assert!(!prefix.join("bin/jq").exists());
+        assert!(!prefix.join("deps/oniguruma/6.9.9").exists());
+        assert!(!prefix.join("opt/oniguruma").exists());
+        assert!(!recipes_dir.join("homebrew/formula/jq.toml").exists());
+        assert!(cache.apps.is_empty());
+    }
+
+    #[test]
+    fn test_dependency_promotion_and_version_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let recipes_dir = tmp.path().join("recipes");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::create_dir_all(&recipes_dir).unwrap();
+
+        let dep_v1 = tmp.path().join("libx/1.0");
+        let dep_v2 = tmp.path().join("libx/2.0");
+        fs::create_dir_all(dep_v1.join("lib")).unwrap();
+        fs::create_dir_all(dep_v2.join("lib")).unwrap();
+        fs::write(dep_v1.join("lib/libx.1.dylib"), b"v1").unwrap();
+        fs::write(dep_v2.join("lib/libx.2.dylib"), b"v2").unwrap();
+
+        let rec = make_tool_recipe("libx", false, vec![]);
+        let mut cache = UpdateCache::new(vec![]);
+
+        let r1 = install_extracted_bottle_to_prefix(
+            &dep_v1, &rec, "1.0", ":any", false, &prefix, &cache,
+        )
+        .unwrap();
+        let r2 = install_extracted_bottle_to_prefix(
+            &dep_v2, &rec, "2.0", ":any", false, &prefix, &cache,
+        )
+        .unwrap();
+
+        assert!(prefix.join("deps/libx/1.0/lib/libx.1.dylib").exists());
+        assert!(prefix.join("deps/libx/2.0/lib/libx.2.dylib").exists());
+        assert_ne!(r1.install_root_rel, r2.install_root_rel);
+
+        // Promotion flips installed_on_request = true and prevents orphan cleanup
+        cache.upsert_by_type(CachedApp {
+            name: "cmake".to_string(),
+            package_type: PackageType::Tool,
+            managed: true,
+            installed_on_request: false,
+            required_by: vec!["foo".to_string()],
+            ..Default::default()
+        });
+        assert!(promote_dependency(&mut cache, "cmake"));
+        assert!(cache.find_by_type("cmake", PackageType::Tool).unwrap().installed_on_request);
+        assert!(cache.orphaned_dependencies().is_empty());
+    }
+
+    #[test]
+    fn test_post_install_steps_execution_and_traversal_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let root_abs = prefix.join("pkg/openssl@3/3.4.0");
+        fs::create_dir_all(prefix.join("etc/ca-certificates")).unwrap();
+        fs::create_dir_all(&root_abs).unwrap();
+        fs::write(prefix.join("etc/ca-certificates/cert.pem"), b"certs").unwrap();
+
+        let val = serde_json::json!({
+            "name": "openssl@3",
+            "full_name": "openssl@3",
+            "keg_only": true,
+            "versions": { "stable": "3.4.0", "bottle": true },
+            "post_install_defined": true,
+            "post_install_steps": [
+                {
+                    "type": "mkdir_p",
+                    "path": "{{pkgetc}}/certs"
+                },
+                {
+                    "type": "symlink",
+                    "source": { "path": "{{etc}}/ca-certificates/cert.pem" },
+                    "target": { "path": "{{pkgetc}}/cert.pem" },
+                    "force": true
+                },
+                {
+                    "type": "touch",
+                    "path": "{{var}}/openssl_ready"
+                }
+            ]
+        });
+        let rec = parse_formula_json_value(&val).unwrap();
+        let meta = rec.homebrew_formula.as_ref().unwrap();
+        run_post_install_steps(meta, "openssl@3", &prefix, &root_abs).unwrap();
+
+        assert!(prefix.join("etc/openssl@3/certs").is_dir());
+        assert!(prefix.join("etc/openssl@3/cert.pem").is_symlink());
+        assert!(prefix.join("var/openssl_ready").exists());
+
+        // Traversal outside prefix must be rejected
+        let bad_val = serde_json::json!({
+            "name": "bad",
+            "full_name": "bad",
+            "versions": { "stable": "1.0.0", "bottle": true },
+            "post_install_steps": [
+                { "type": "touch", "path": "/tmp/evil_outside_prefix" }
+            ]
+        });
+        let bad_rec = parse_formula_json_value(&bad_val).unwrap();
+        let err = run_post_install_steps(
+            bad_rec.homebrew_formula.as_ref().unwrap(),
+            "bad",
+            &prefix,
+            &root_abs,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside prefix"));
+    }
+
+    #[test]
+    fn test_sbin_and_bin_symlinks_rewritten_correctly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let recipes_dir = tmp.path().join("recipes");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::create_dir_all(&recipes_dir).unwrap();
+
+        let bottle = tmp.path().join("stage/mytool/1.2.3");
+        fs::create_dir_all(bottle.join("bin")).unwrap();
+        fs::create_dir_all(bottle.join("sbin")).unwrap();
+        fs::create_dir_all(bottle.join("libexec")).unwrap();
+        fs::create_dir_all(bottle.join("lib/pkg")).unwrap();
+        fs::create_dir_all(bottle.join("share/docs")).unwrap();
+
+        fs::write(bottle.join("libexec/mydaemon"), b"daemon-body").unwrap();
+        fs::write(bottle.join("bin/mytool"), b"tool-body").unwrap();
+        fs::write(bottle.join("lib/pkg/cli.js"), b"js-body").unwrap();
+
+        // Symlinks across bin/, sbin/, share/
+        symlink("../libexec/mydaemon", bottle.join("sbin/mydaemon")).unwrap();
+        symlink("../bin/mytool", bottle.join("sbin/mytool-admin")).unwrap();
+        symlink("mydaemon", bottle.join("sbin/mydaemon-alias")).unwrap();
+        symlink("../lib/pkg/cli.js", bottle.join("bin/cli-via-lib")).unwrap();
+        symlink("../../libexec/mydaemon", bottle.join("share/docs/helper")).unwrap();
+
+        let rec = make_tool_recipe("mytool", false, vec![]);
+        let mut cache = UpdateCache::new(vec![]);
+        let installed = install_extracted_bottle_to_prefix(
+            &bottle,
+            &rec,
+            "1.2.3",
+            ":any",
+            true,
+            &prefix,
+            &cache,
+        )
+        .unwrap();
+
+        // Verify symlinks exist and resolve to the exact intended contents
+        assert!(prefix.join("sbin/mydaemon").is_symlink());
+        assert_eq!(
+            fs::read_to_string(prefix.join("sbin/mydaemon")).unwrap(),
+            "daemon-body"
+        );
+        assert!(prefix.join("sbin/mytool-admin").is_symlink());
+        assert_eq!(
+            fs::read_to_string(prefix.join("sbin/mytool-admin")).unwrap(),
+            "tool-body"
+        );
+        assert!(prefix.join("sbin/mydaemon-alias").is_symlink());
+        assert_eq!(
+            fs::read_to_string(prefix.join("sbin/mydaemon-alias")).unwrap(),
+            "daemon-body"
+        );
+        assert!(prefix.join("bin/cli-via-lib").is_symlink());
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/cli-via-lib")).unwrap(),
+            "js-body"
+        );
+        assert!(prefix.join("share/docs/helper").is_symlink());
+        assert_eq!(
+            fs::read_to_string(prefix.join("share/docs/helper")).unwrap(),
+            "daemon-body"
+        );
+
+        // Uninstall cleans up every symlink and private root
+        cache.upsert_by_type(CachedApp {
+            name: "mytool".to_string(),
+            package_type: PackageType::Tool,
+            local_version: "1.2.3".to_string(),
+            remote_version: "1.2.3".to_string(),
+            managed: true,
+            installed_files: installed.installed_files,
+            install_root: installed.install_root_rel,
+            ..Default::default()
+        });
+        uninstall_tool_in_prefix("mytool", &prefix, &mut cache, &recipes_dir).unwrap();
+        assert!(!prefix.join("sbin/mydaemon").exists());
+        assert!(!prefix.join("sbin/mydaemon-alias").exists());
+        assert!(!prefix.join("bin/cli-via-lib").exists());
+        assert!(!prefix.join("share/docs/helper").exists());
+        assert!(!prefix.join("pkg/mytool/1.2.3").exists());
+    }
+
+    #[test]
+    fn test_pacman_style_etc_config_and_bash_completion_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let recipes_dir = tmp.path().join("recipes");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::create_dir_all(&recipes_dir).unwrap();
+
+        let bottle = tmp.path().join("stage/fasttool/1.0");
+        fs::create_dir_all(bottle.join("bin")).unwrap();
+        fs::create_dir_all(bottle.join("etc/bash_completion.d")).unwrap();
+        fs::create_dir_all(bottle.join("etc/fasttool")).unwrap();
+        fs::write(bottle.join("bin/fasttool"), b"bin").unwrap();
+        fs::write(bottle.join("etc/bash_completion.d/fasttool"), b"comp").unwrap();
+        fs::write(bottle.join("etc/fasttool/default.conf"), b"a=1").unwrap();
+        fs::write(bottle.join("etc/fasttool/user.conf"), b"b=1").unwrap();
+
+        let rec = make_tool_recipe("fasttool", false, vec![]);
+        let mut cache = UpdateCache::new(vec![]);
+        let installed = install_extracted_bottle_to_prefix(
+            &bottle, &rec, "1.0", ":any", true, &prefix, &cache,
+        )
+        .unwrap();
+
+        // var/ was not created unnecessarily
+        assert!(!prefix.join("var").exists());
+        // bash_completion.d is tracked in installed_files (not config_files)
+        assert!(installed
+            .installed_files
+            .contains(&"etc/bash_completion.d/fasttool".to_string()));
+        assert!(!installed.config_files.contains_key("etc/bash_completion.d/fasttool"));
+        assert!(installed.config_files.contains_key("etc/fasttool/default.conf"));
+        assert!(installed.config_files.contains_key("etc/fasttool/user.conf"));
+
+        // User modifies user.conf; default.conf remains untouched
+        fs::write(prefix.join("etc/fasttool/user.conf"), b"b=custom").unwrap();
+
+        cache.upsert_by_type(CachedApp {
+            name: "fasttool".to_string(),
+            package_type: PackageType::Tool,
+            local_version: "1.0".to_string(),
+            remote_version: "1.0".to_string(),
+            managed: true,
+            installed_files: installed.installed_files,
+            install_root: installed.install_root_rel,
+            config_files: installed.config_files,
+            ..Default::default()
+        });
+
+        uninstall_tool_in_prefix("fasttool", &prefix, &mut cache, &recipes_dir).unwrap();
+
+        // Completion and untouched default config are removed
+        assert!(!prefix.join("bin/fasttool").exists());
+        assert!(!prefix.join("etc/bash_completion.d/fasttool").exists());
+        assert!(!prefix.join("etc/bash_completion.d").exists());
+        assert!(!prefix.join("etc/fasttool/default.conf").exists());
+        // Modified config is preserved
+        assert_eq!(
+            fs::read_to_string(prefix.join("etc/fasttool/user.conf")).unwrap(),
+            "b=custom"
+        );
+
+        // If user also had not modified user.conf, etc/ itself would be pruned completely
+        fs::remove_file(prefix.join("etc/fasttool/user.conf")).unwrap();
+        prune_empty_parent_dirs(&prefix.join("etc/fasttool/user.conf"), &prefix);
+        assert!(!prefix.join("etc").exists());
+        assert!(prefix.join("bin").exists());
+    }
+
+    #[test]
+    fn test_upgrade_prunes_stale_files_and_old_pkg_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        fs::create_dir_all(&prefix).unwrap();
+
+        let rec = make_tool_recipe("upgrader", false, vec![]);
+        let mut cache = UpdateCache::new(vec![]);
+
+        // v1 has bin/upgrader, bin/deprecated-cmd, libexec/helper, etc/up.conf, etc/custom.conf
+        let v1 = tmp.path().join("stage/upgrader/1.0");
+        fs::create_dir_all(v1.join("bin")).unwrap();
+        fs::create_dir_all(v1.join("libexec")).unwrap();
+        fs::create_dir_all(v1.join("etc")).unwrap();
+        fs::write(v1.join("bin/upgrader"), b"v1").unwrap();
+        fs::write(v1.join("bin/deprecated-cmd"), b"old").unwrap();
+        fs::write(v1.join("libexec/helper"), b"h1").unwrap();
+        fs::write(v1.join("etc/up.conf"), b"default_v1").unwrap();
+        fs::write(v1.join("etc/custom.conf"), b"cust_v1").unwrap();
+
+        let r1 =
+            install_extracted_bottle_to_prefix(&v1, &rec, "1.0", ":any", true, &prefix, &cache)
+                .unwrap();
+        cache.upsert_by_type(CachedApp {
+            name: "upgrader".to_string(),
+            package_type: PackageType::Tool,
+            local_version: "1.0".to_string(),
+            remote_version: "1.0".to_string(),
+            managed: true,
+            installed_files: r1.installed_files,
+            install_root: r1.install_root_rel,
+            config_files: r1.config_files,
+            ..Default::default()
+        });
+
+        // User edits custom.conf, leaves up.conf untouched
+        fs::write(prefix.join("etc/custom.conf"), b"user_edited").unwrap();
+
+        // v2 drops bin/deprecated-cmd, bumps libexec/helper, updates etc/up.conf and etc/custom.conf
+        let v2 = tmp.path().join("stage/upgrader/2.0");
+        fs::create_dir_all(v2.join("bin")).unwrap();
+        fs::create_dir_all(v2.join("libexec")).unwrap();
+        fs::create_dir_all(v2.join("etc")).unwrap();
+        fs::write(v2.join("bin/upgrader"), b"v2").unwrap();
+        fs::write(v2.join("libexec/helper"), b"h2").unwrap();
+        fs::write(v2.join("etc/up.conf"), b"default_v2").unwrap();
+        fs::write(v2.join("etc/custom.conf"), b"cust_v2").unwrap();
+
+        let prev = cache
+            .find_by_type("upgrader", PackageType::Tool)
+            .unwrap()
+            .clone();
+        let r2 =
+            install_extracted_bottle_to_prefix(&v2, &rec, "2.0", ":any", true, &prefix, &cache)
+                .unwrap();
+        cleanup_superseded_tool_install(&prev, &r2, &prefix);
+
+        // Old binary and old pkg/upgrader/1.0 dir are pruned
+        assert!(!prefix.join("bin/deprecated-cmd").exists());
+        assert!(!prefix.join("pkg/upgrader/1.0").exists());
+        assert!(prefix.join("pkg/upgrader/2.0/libexec/helper").exists());
+        assert_eq!(fs::read(prefix.join("bin/upgrader")).unwrap(), b"v2");
+        // Untouched config updated to v2; user-edited config preserved!
+        assert_eq!(
+            fs::read_to_string(prefix.join("etc/up.conf")).unwrap(),
+            "default_v2"
+        );
+        assert_eq!(
+            fs::read_to_string(prefix.join("etc/custom.conf")).unwrap(),
+            "user_edited"
+        );
+    }
+}

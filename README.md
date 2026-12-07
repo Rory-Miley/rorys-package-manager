@@ -10,9 +10,10 @@
 ## Table of Contents
 
 - [Installation](#installation)
-  - [1. Clone & Install System-Wide](#1-clone--install-system-wide)
-  - [2. Uninstall `rpm`](#2-uninstall-rpm)
-  - [3. Local Development Mode](#3-local-development-mode)
+  - [1. Quick Web Install (Recommended)](#1-quick-web-install-recommended)
+  - [2. Local Repo Checkout Install](#2-local-repo-checkout-install)
+  - [3. Uninstall `rpm`](#3-uninstall-rpm)
+  - [4. Local Development Mode](#4-local-development-mode)
 - [Commands](#commands)
   - [CLI Reference](#cli-reference)
   - [Common Examples](#common-examples)
@@ -28,33 +29,47 @@
 
 ## Installation
 
-### 1. Clone & Install System-Wide
-Clone the repository and run the installer script (requires **Rust $\ge$ 1.85.0** for Rust 2024 Edition — see [`requirements.txt`](requirements.txt)):
+### 1. Quick Web Install (Recommended)
+Run the interactive installer directly via `curl`:
 ```sh
-git clone https://github.com/Rory-Miley/rorys-package-manager.git
-cd rorys-package-manager
-./scripts/install-local.sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Rory-Miley/rorys-package-manager/master/install.sh)"
 ```
-This script:
-1. Compiles the optimized release binary (`cargo build --release`).
-2. Installs the executable to `/opt/rpm/bin/rpm`.
-3. Adds `/opt/rpm/bin` to your system `$PATH` via `/etc/paths.d/rpm`.
-4. Seeds persistent recipes to `~/.rpm/recipes/rpm/`.
+The installer offers:
+1. **Download pre-compiled binary** (Apple Silicon / `arm64`, macOS 12+ — no Rust required, SHA-256 verified from GitHub Releases).
+2. **Compile from scratch** (requires **Rust $\ge$ 1.85.0** for Rust 2024 Edition — see [`requirements.txt`](requirements.txt)).
+
+It performs the following setup:
+1. Installs the binary to `/opt/rpm/bin/rpm` and creates `/opt/rpm/sbin`.
+2. Registers `/opt/rpm/bin` and `/opt/rpm/sbin` in your system `$PATH` via `/etc/paths.d/rpm`.
+3. Seeds persistent recipes to `~/.rpm/recipes/rpm/`.
 
 Once complete, open a new terminal window and run `rpm` from anywhere:
 ```sh
 rpm update
 rpm install vlc
+rpm install fastfetch
 ```
 
-### 2. Uninstall `rpm`
-To cleanly remove `rpm` from your system:
+### 2. Local Repo Checkout Install
+You can also clone the repository and run the installer locally:
 ```sh
-./scripts/uninstall-local.sh
+git clone https://github.com/Rory-Miley/rorys-package-manager.git
+cd rorys-package-manager
+./install.sh
 ```
 
-### 3. Local Development Mode
-You can also run commands directly from source inside the repository without installing system-wide:
+### 3. Uninstall `rpm`
+To cleanly remove `rpm` from your system via `curl` or a local checkout:
+```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Rory-Miley/rorys-package-manager/master/uninstall.sh)"
+```
+Or locally:
+```sh
+./uninstall.sh
+```
+
+### 4. Local Development Mode
+You can also run commands directly from source inside the repository without installing system-wide (CLI tools install into `./local/bin/` and `./local/sbin/` rather than `$PATH`):
 ```sh
 cargo run -- <command>
 ```
@@ -67,36 +82,42 @@ cargo run -- <command>
 
 | Command | Description |
 |---|---|
-| `rpm install <app>...` | Install one or more apps by name, alias, or Homebrew cask token (`-c` for clean download, `--verified` or `--upstream` for Homebrew track override) |
-| `rpm update [-v]` | Check installed apps against upstream releases and refresh the update cache |
-| `rpm upgrade [-v] [-c]` | Download, verify SHA-256, and install pending updates for managed apps |
-| `rpm list [-v]` | List locally installed packages and versions (`-v` for bundle paths, descriptions, and recipe origins) |
-| `rpm uninstall <app>` | Safely remove a managed app from `/Applications` and clean up its state |
-| `rpm cleanup [app] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
+| `rpm install [--app \| --tool] [--no-quarantine] <pkg>...` | Install one or more GUI apps or CLI tools by name, alias, or Homebrew token (`-c` for clean download, `--verified` or `--upstream` for Homebrew cask track override, `--no-quarantine` to strip Apple quarantine on Homebrew packages) |
+| `rpm update [-v]` | Check installed apps and tools against upstream releases and refresh the update cache |
+| `rpm upgrade [-v] [-c] [--no-quarantine]` | Download, verify SHA-256, and install pending updates for managed apps and tools |
+| `rpm list [-v]` | List locally installed apps, CLI tools, and dependencies (`-v` for target paths, dependency edges, descriptions, and recipe origins) |
+| `rpm uninstall [--app \| --tool] <pkg>` | Safely remove a managed app from `/Applications` or a CLI tool from `/opt/rpm/` (auto-removes orphaned dependencies) |
+| `rpm cleanup [pkg] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
 | `rpm homebrew [-default \| -upstream \| -request]` | View or set the default verification track for Homebrew casks |
 | `rpm help` | Show CLI usage and available local recipes |
 
 ### Common Examples
 
 ```sh
-# Install a single app or multiple apps in a batch
+# Install GUI apps or CLI tools (single or batch)
 rpm install qbt
 rpm install librewolf qbt vlc
+rpm install fastfetch jq
 
-# Install a Homebrew cask using a specific track
-rpm install vlc --verified    # Homebrew-vetted URL & SHA-256
-rpm install vlc --upstream    # Direct developer release
+# Disambiguate when a package exists as both a GUI app and a CLI tool
+rpm install --tool emacs
+rpm install --app emacs
 
-# Check for updates and upgrade managed apps
+# Install a Homebrew cask using a specific track (or opt in to quarantine stripping)
+rpm install vlc --verified       # Homebrew-vetted URL & SHA-256
+rpm install vlc --upstream       # Direct developer release
+rpm install some-app --no-quarantine
+
+# Check for updates and upgrade managed apps & tools
 rpm update
 rpm upgrade
 
-# Inspect installed apps and clean cached installers
+# Inspect installed packages and clean cached installers
 rpm list -v
 rpm cleanup
 ```
 
-> **Note on Existing Apps:** If an application already exists in `/Applications` and was **not** installed by `rpm` (unmanaged), `rpm` will refuse to overwrite or auto-update it. Remove the existing `.app` bundle first if you want `rpm` to manage it.
+> **Note on Existing Files & Apps:** If an app already exists in `/Applications` or a binary/file already exists in `/opt/rpm/{bin,sbin,share}` and was **not** installed by `rpm` (unmanaged), `rpm` will refuse to overwrite or auto-update it. Remove the existing file or bundle first if you want `rpm` to manage it.
 
 ---
 
@@ -104,17 +125,17 @@ rpm cleanup
 
 NOT TO BE CONFUSED WITH "red hat package manager (rpm) for linux", it is annoying and unfortunate that they have the same name as me, but I don't use Fedora (Arch obviously) and this package manager is for macOS. I will consider changing the name... never.
 
-A fast, lightweight, and safe macOS CLI package manager written in Rust, designed for managing, updating, and installing unsigned and custom macOS software. In addition, it strips Apple's "quarantine" attribute and automatically registers applications with Spotlight and Launchpad.
+A fast, lightweight, and safe macOS CLI package manager written in Rust, designed for managing, updating, and installing both **GUI apps** (unsigned/custom recipes + Homebrew Casks) and **CLI tools** (Homebrew Formulae via verified GHCR bottles).
 
-This package manager utilises custom recipes for apps that are not maintained by homebrew as well as hooking into the existing api from homebrew to allow the install of any casks from their repo. To do this the `.json` files are converted to `.toml` on the fly and stored locally on your device.
+For GUI apps, `rpm` strips Apple's quarantine attribute on unsigned native recipes, performs atomic bundle swaps with automatic rollback, and registers apps with Spotlight and Launchpad. For CLI tools, `rpm` resolves runtime dependencies, relocates Mach-O dynamic libraries (`install_name_tool` + ad-hoc `codesign`), isolates library dependencies under `deps/`, exposes `bin/`/`sbin/`/`share/` directly without a Cellar symlink farm, and tracks `etc/` configs and files pacman-style so upgrades and uninstalls leave zero clutter behind.
 
-Currently, only casks are supported from homebrew. Non GUI apps will be supported at a later date.
+On-demand Homebrew `.json` payloads are converted into declarative `.toml` recipes locally on your device—no massive local catalog tap clones required.
 
 ### Compatibility
 
 Tested and verified on:
 - Apple Silicon (MacBook M3 Pro): macOS 15+ / 26.x
-- Supported architectures: `arm64` (Apple Silicon) & `x86_64` (Intel)
+- Supported architectures: `arm64` (Apple Silicon) & `x86_64` (Intel, compile from source)
 
 ---
 
@@ -123,7 +144,7 @@ Tested and verified on:
 | Principle | Meaning |
 |---|---|
 | **Good CLI** | Clean, `pip`-inspired output with connected tree progress bars, clear status badges, and friendly errors (verbose diagnostics stay behind `-v`) |
-| **Don't break installs** | Atomic directory swaps, automatic backup/rollback on failure, running app checks, and strict protection for unmanaged apps in `/Applications` |
+| **Don't break installs** | Atomic directory swaps, automatic backup/rollback on failure, running app checks, and strict protection for unmanaged apps and files |
 | **Be fast** | Index-free on-demand resolution (no multi-gigabyte local catalog clones) and single-pass streaming SHA-256 verification |
 | **Recipe-driven** | Simple, declarative `.toml` manifests decoupled from Rust code—adding or editing a package requires zero recompilation |
 | **Learn Rust** | Clear, idiomatic, functional Rust |
@@ -132,9 +153,9 @@ Tested and verified on:
 
 ## Adding Your Own Recipes
 
-Native package recipes live in `recipes/rpm/<app_name>.toml` (or `~/.rpm/recipes/rpm/` when installed system-wide). Adding a new package requires **zero Rust recompilation**.
+Native package recipes live in `recipes/rpm/app/<app_name>.toml` and `recipes/rpm/tool/<tool_name>.toml` (or `~/.rpm/recipes/rpm/` when installed system-wide). Adding a new package requires **zero Rust recompilation**.
 
-### Example: GitHub Release (`recipes/rpm/qbittorrent.toml`)
+### Example: GitHub Release (`recipes/rpm/app/qbittorrent.toml`)
 ```toml
 name = "qBittorrent"
 aliases = ["qbittorrent", "qbt"]
@@ -151,7 +172,7 @@ locator = "qbittorrent/qBittorrent"
 strategy = "github_latest_release"
 ```
 
-### Example: Conflicting Packages (`recipes/rpm/chromium.toml`)
+### Example: Conflicting Packages (`recipes/rpm/app/chromium.toml`)
 ```toml
 name = "Chromium"
 aliases = ["chromium", "chrome"]
