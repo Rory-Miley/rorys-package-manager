@@ -89,6 +89,7 @@ cargo run -- <command>
 | `rpm uninstall [--app \| --tool] <pkg>` | Safely remove a managed app from `/Applications` or a CLI tool from `/opt/rpm/` (auto-removes orphaned dependencies) |
 | `rpm cleanup [pkg] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
 | `rpm homebrew [-default \| -upstream \| -request]` | View or set the default verification track for Homebrew casks |
+| `rpm migrate [homebrew] [--apps \| --tools] [--dry-run] [-v]` | Interactively adopt existing Homebrew GUI apps (including suites) and/or CLI tools into `rpm` |
 | `rpm help` | Show CLI usage and available local recipes |
 
 ### Common Examples
@@ -112,8 +113,10 @@ rpm install some-app --no-quarantine
 rpm update
 rpm upgrade
 
-# Inspect installed packages and clean cached installers
+# Inspect installed packages, migrate from Homebrew, and clean cached installers
 rpm list -v
+rpm migrate
+rpm migrate --tools --dry-run
 rpm cleanup
 ```
 
@@ -127,7 +130,7 @@ NOT TO BE CONFUSED WITH "red hat package manager (rpm) for linux", it is annoyin
 
 A fast, lightweight, and safe macOS CLI package manager written in Rust, designed for managing, updating, and installing both **GUI apps** (unsigned/custom recipes + Homebrew Casks) and **CLI tools** (Homebrew Formulae via verified GHCR bottles).
 
-For GUI apps, `rpm` strips Apple's quarantine attribute on unsigned native recipes, performs atomic bundle swaps with automatic rollback, and registers apps with Spotlight and Launchpad. For CLI tools, `rpm` resolves runtime dependencies, relocates Mach-O dynamic libraries (`install_name_tool` + ad-hoc `codesign`), isolates library dependencies under `deps/`, exposes `bin/`/`sbin/`/`share/` directly without a Cellar symlink farm, and tracks `etc/` configs and files pacman-style so upgrades and uninstalls leave zero clutter behind.
+For GUI apps, `rpm` supports standard `.app` bundles, multi-app casks, and application suite folders (such as KiCad), strips Apple's quarantine attribute on unsigned native recipes, performs atomic swaps with automatic rollback, and registers apps with Spotlight and Launchpad. For CLI tools, `rpm` resolves runtime dependencies, relocates Mach-O dynamic libraries (`install_name_tool` + ad-hoc `codesign`) plus opt-in `__TEXT,__cstring` prefix patching, isolates library dependencies under `deps/`, exposes `bin/`/`sbin/`/`share/` directly without a Cellar symlink farm, and tracks `etc/` configs and files pacman-style so upgrades and uninstalls leave zero clutter behind. You can also migrate existing GUI apps and CLI tools over from Homebrew interactively via `rpm migrate`.
 
 On-demand Homebrew `.json` payloads are converted into declarative `.toml` recipes locally on your device—no massive local catalog tap clones required.
 

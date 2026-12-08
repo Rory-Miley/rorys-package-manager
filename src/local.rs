@@ -4,20 +4,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Reads the custom rpm version tag from extended attributes on the app bundle.
-pub fn get_bundle_rpm_version(bundle_name: &str) -> Option<String> {
-    let clean_bundle = if bundle_name.ends_with(".app") {
-        bundle_name.to_string()
-    } else {
-        format!("{}.app", bundle_name)
-    };
-    let path = format!("/Applications/{}", clean_bundle);
-    if !Path::new(&path).exists() {
+/// Reads the custom rpm version tag from extended attributes on any install path (bundle or suite dir).
+pub fn get_path_rpm_version(path: &Path) -> Option<String> {
+    if !path.exists() {
         return None;
     }
-
+    let path_str = path.to_str()?;
     let output = Command::new("xattr")
-        .args(["-p", "user.rpm.version", &path])
+        .args(["-p", "user.rpm.version", path_str])
         .output()
         .ok()?;
 
@@ -31,6 +25,28 @@ pub fn get_bundle_rpm_version(bundle_name: &str) -> Option<String> {
     None
 }
 
+/// Stores the custom rpm version tag in extended attributes on any install path (bundle or suite dir).
+pub fn set_path_rpm_version(path: &Path, version: &str) {
+    if path.exists() {
+        if let Some(path_str) = path.to_str() {
+            let _ = Command::new("xattr")
+                .args(["-w", "user.rpm.version", version, path_str])
+                .output();
+        }
+    }
+}
+
+/// Reads the custom rpm version tag from extended attributes on the app bundle.
+pub fn get_bundle_rpm_version(bundle_name: &str) -> Option<String> {
+    let clean_bundle = if bundle_name.ends_with(".app") {
+        bundle_name.to_string()
+    } else {
+        format!("{}.app", bundle_name)
+    };
+    let path = PathBuf::from(format!("/Applications/{}", clean_bundle));
+    get_path_rpm_version(&path)
+}
+
 /// Stores the custom rpm version tag in extended attributes on the app bundle.
 pub fn set_bundle_rpm_version(bundle_name: &str, version: &str) {
     let clean_bundle = if bundle_name.ends_with(".app") {
@@ -38,12 +54,23 @@ pub fn set_bundle_rpm_version(bundle_name: &str, version: &str) {
     } else {
         format!("{}.app", bundle_name)
     };
-    let path = format!("/Applications/{}", clean_bundle);
-    if Path::new(&path).exists() {
-        let _ = Command::new("xattr")
-            .args(["-w", "user.rpm.version", version, &path])
-            .output();
+    let path = PathBuf::from(format!("/Applications/{}", clean_bundle));
+    set_path_rpm_version(&path, version);
+}
+
+/// Reads `CFBundleShortVersionString` (falling back to `CFBundleVersion`) from any `.app` bundle path.
+pub fn get_bundle_version_at_path(bundle_path: &Path) -> Option<String> {
+    let plist_path = bundle_path.join("Contents/Info.plist");
+    if !plist_path.exists() {
+        return None;
     }
+    let plist_str = plist_path.to_str()?;
+    if let Some(v) = read_plist_key(plist_str, "CFBundleShortVersionString") {
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    read_plist_key(plist_str, "CFBundleVersion")
 }
 
 /// Checks if an app exists in /Applications and extracts its version string.
@@ -99,7 +126,125 @@ pub fn get_bundle_local_version(bundle_name: &str, is_snapshot: bool) -> Option<
     read_plist_key(&plist_path, "CFBundleVersion")
 }
 
-/// Helper extracting local version based on recipe configuration (app bundles or CLI tools).
+/// Lists direct `.app` entries inside a suite directory.
+/// Real `.app` directories come first (sorted alphabetically), followed by `.app` symlinks.
+pub fn find_apps_in_suite(suite_path: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(suite_path) else {
+        return Vec::new();
+    };
+    let mut real_apps: Vec<PathBuf> = Vec::new();
+    let mut symlink_apps: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || !name.ends_with(".app") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            symlink_apps.push(p);
+        } else if meta.is_dir() {
+            real_apps.push(p);
+        }
+    }
+
+    let sort_key = |p: &Path| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    real_apps.sort_by_key(|a| sort_key(a));
+    symlink_apps.sort_by_key(|a| sort_key(a));
+    real_apps.extend(symlink_apps);
+    real_apps
+}
+
+/// Inspects a suite folder (e.g. `/Applications/KiCad`) and extracts its version string,
+/// preferring a real `.app` matching the suite folder name (`KiCad.app`), then any other real `.app`.
+pub fn get_suite_version_at_path(suite_path: &Path) -> Option<String> {
+    let apps = find_apps_in_suite(suite_path);
+    let real_apps: Vec<PathBuf> = apps
+        .into_iter()
+        .filter(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if real_apps.is_empty() {
+        return None;
+    }
+
+    let suite_stem = suite_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    if let Some(matching) = real_apps.iter().find(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case(suite_stem))
+            .unwrap_or(false)
+    }) {
+        if let Some(ver) = get_bundle_version_at_path(matching) {
+            return Some(ver);
+        }
+    }
+
+    for app in &real_apps {
+        if let Some(ver) = get_bundle_version_at_path(app) {
+            return Some(ver);
+        }
+    }
+
+    None
+}
+
+/// Validates that a suite directory exists as a non-symlink directory containing at least
+/// one valid real `.app` bundle (internal relative `.app` symlinks are allowed).
+pub fn validate_suite_dir(suite_path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(suite_path).map_err(|_| {
+        format!(
+            "Suite directory {} does not exist",
+            suite_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "Suite path {} is not a real directory",
+            suite_path.display()
+        ));
+    }
+
+    let real_apps: Vec<PathBuf> = find_apps_in_suite(suite_path)
+        .into_iter()
+        .filter(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if real_apps.is_empty() {
+        return Err(format!(
+            "Suite directory {} contains no valid .app bundles",
+            suite_path.display()
+        ));
+    }
+
+    for app in &real_apps {
+        validate_app_bundle(app)?;
+    }
+
+    Ok(())
+}
+
+/// Helper extracting local version based on recipe configuration (app bundles, suites, or CLI tools).
 pub fn get_recipe_local_version(recipe: &Recipe) -> Option<String> {
     if recipe.is_tool() {
         let cache = crate::cache::load_cache_or_empty().ok()?;
@@ -121,6 +266,41 @@ pub fn get_recipe_local_version(recipe: &Recipe) -> Option<String> {
             return Some(entry.local_version.clone());
         }
         return None;
+    }
+
+    if recipe.is_suite() {
+        let suite_path = recipe.primary_install_path();
+        if !suite_path.exists() {
+            return None;
+        }
+
+        if let Some(xattr_ver) = get_path_rpm_version(&suite_path) {
+            return Some(xattr_ver);
+        }
+
+        let base_plist_ver = get_suite_version_at_path(&suite_path);
+
+        if let Ok(cache) = crate::cache::load_cache_or_empty() {
+            if let Some(cached) = cache.find_by_type(&recipe.name, PackageType::App) {
+                if cached.managed {
+                    if let Some(ref base) = base_plist_ver {
+                        if (cached.remote_version.starts_with(base) && cached.remote_version.contains(['-', '_']))
+                            || (cached.local_version.starts_with(base) && cached.local_version.contains(['-', '_']))
+                        {
+                            let full = if cached.local_version.contains(['-', '_']) {
+                                cached.local_version.clone()
+                            } else {
+                                cached.remote_version.clone()
+                            };
+                            set_path_rpm_version(&suite_path, &full);
+                            return Some(full);
+                        }
+                    }
+                }
+            }
+        }
+
+        return base_plist_ver;
     }
 
     let clean_bundle = if recipe.bundle_name.ends_with(".app") {
@@ -197,6 +377,19 @@ pub fn is_app_running(bundle_name: &str) -> bool {
         Ok(o) => o.status.success(),
         Err(_) => false,
     }
+}
+
+/// Checks which `.app` entries inside a suite directory are currently running.
+pub fn is_suite_running(suite_path: &Path) -> Vec<String> {
+    let mut running = Vec::new();
+    for app in find_apps_in_suite(suite_path) {
+        if let Some(name) = app.file_name().and_then(|s| s.to_str()) {
+            if is_app_running(name) && !running.iter().any(|r: &String| r.eq_ignore_ascii_case(name)) {
+                running.push(name.to_string());
+            }
+        }
+    }
+    running
 }
 
 /// Attempts to gracefully request an application to quit via AppleScript.
@@ -388,6 +581,28 @@ pub fn unregister_app_from_system(bundle_path: &Path) {
     }
 }
 
+/// Registers a suite directory and all contained `.app` bundles with Launch Services & Spotlight.
+pub fn register_suite_with_system(suite_path: &Path) -> Result<(), String> {
+    if !suite_path.exists() {
+        return Err(format!(
+            "Cannot register non-existent suite path: {}",
+            suite_path.display()
+        ));
+    }
+    let _ = Command::new("touch").arg(suite_path).status();
+    for app in find_apps_in_suite(suite_path) {
+        let _ = register_app_with_system(&app);
+    }
+    Ok(())
+}
+
+/// Unregisters all `.app` entries inside a suite directory from Launch Services.
+pub fn unregister_suite_from_system(suite_path: &Path) {
+    for app in find_apps_in_suite(suite_path) {
+        unregister_app_from_system(&app);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +690,58 @@ mod tests {
             fs::metadata(&dylib_path).unwrap().permissions().mode() & 0o777,
             0o444
         );
+    }
+
+    #[test]
+    fn test_suite_inspection_and_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let suite = tmp.path().join("KiCad");
+        fs::create_dir_all(&suite).unwrap();
+
+        // Empty suite fails validation
+        assert!(validate_suite_dir(&suite).is_err());
+
+        // Helper .app without Info.plist initially
+        let main_app = suite.join("KiCad.app");
+        fs::create_dir_all(main_app.join("Contents/MacOS")).unwrap();
+        assert!(validate_suite_dir(&suite).is_err());
+
+        let write_plist = |app_dir: &Path, ver: &str| {
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <plist version=\"1.0\"><dict>\n\
+                 <key>CFBundleShortVersionString</key><string>{}</string>\n\
+                 </dict></plist>\n",
+                ver
+            );
+            fs::write(app_dir.join("Contents/Info.plist"), plist).unwrap();
+        };
+
+        write_plist(&main_app, "10.0.8");
+        let helper_app = suite.join("AuxHelper.app");
+        fs::create_dir_all(helper_app.join("Contents/MacOS")).unwrap();
+        write_plist(&helper_app, "1.2.3");
+
+        // Internal relative .app symlink (like KiCad's PCB Editor.app)
+        let pcb_sub = main_app.join("Contents/Applications/pcbnew.app");
+        fs::create_dir_all(pcb_sub.join("Contents/MacOS")).unwrap();
+        std::os::unix::fs::symlink(
+            "KiCad.app/Contents/Applications/pcbnew.app",
+            suite.join("PCB Editor.app"),
+        )
+        .unwrap();
+
+        assert!(validate_suite_dir(&suite).is_ok());
+
+        // find_apps_in_suite puts real dirs first, symlink last
+        let found = find_apps_in_suite(&suite);
+        let names: Vec<&str> = found
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()))
+            .collect();
+        assert_eq!(names, vec!["AuxHelper.app", "KiCad.app", "PCB Editor.app"]);
+
+        // Version prefers KiCad.app matching suite folder name over AuxHelper.app
+        assert_eq!(get_suite_version_at_path(&suite).as_deref(), Some("10.0.8"));
     }
 }

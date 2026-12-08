@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.6.0] - 2026-12-07
+
+### Added
+- **Interactive Homebrew Migration Wizard (`rpm migrate [homebrew]`)**:
+  - Added unified interactive scope selection (`GUI Apps`, `CLI Tools`, or `Both`) with `--apps` / `--tools` (`--cask` / `--formulae`), `--dry-run`, `-v`, `--upstream`, `--verified`, and `--no-quarantine` flags.
+  - **GUI App & Suite Adoption**: Scans Homebrew's `Caskroom` for eligible `.app` bundles and application suite folders, verifies intact non-symlink `/Applications` targets, reuses native `rpm` recipes or generates `recipes/homebrew/cask/<token>.toml` (with local `.metadata` offline fallback), stamps `user.rpm.version` xattr, registers `managed = true` in `cache.toml`, and removes only the Caskroom receipt folder so `/Applications` apps and user settings remain untouched. Includes an optional pre-flight `brew upgrade --cask` prompt.
+  - **CLI Tool Blue/Green Cutover**: Scans `/opt/homebrew/Cellar/*/*/INSTALL_RECEIPT.json` for explicitly requested (`installed_on_request == true`) stable `homebrew/core` bottles, installs each tool and its transitive runtime dependencies cleanly into `rpm`'s prefix first, carries over customized `etc/<tool>` configs (saving stock defaults as `.rpmnew`) and missing `var/<tool>` data, verifies the installed copy before running `brew uninstall --formula <name>` (preserving reverse dependencies and skipping `brew uninstall` / `brew autoremove` automatically in Dev Mode to protect global `$PATH`), offers `brew autoremove`, and runs a read-only shell config audit (`~/.zshrc`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`, `~/.config/fish/config.fish`) flagging active `/opt/homebrew/...` path references.
+- **Multi-App & Application Suite Cask Support**:
+  - Extended `Recipe` and `HomebrewCaskInfo` with `suite_dir` and `extra_bundles` fields, parsing Homebrew Cask JSON `suite` artifacts and multi-`app` / `target` stanzas.
+  - Added suite inspection, version resolution, running-app detection, Launch Services/Spotlight registration, unified multi-target unmanaged protection, `uninstall` cleanup, and atomic multi-target/suite swaps with backup and rollback while preserving internal `.app` symlinks (e.g. `KiCad`).
+- **Opt-In Mach-O `__TEXT,__cstring` Binary Prefix Patching**:
+  - Added `[non-relocatable prefix]` detection during CLI tool discovery (`INSTALL_RECEIPT.json` `binary_relocation_files` and `brew info --installed --json=v2` `cellar` checks) with an explanatory component breakdown.
+  - Added an interactive prompt when non-relocatable tools are selected and a section-restricted Mach-O `__TEXT,__cstring` patcher (`patch_macho_cstring_prefixes`) in `src/tool_installer.rs` using exact-length POSIX slash-padding (`/opt/homebrew` → `/opt//////rpm`, `/opt/homebrew/Cellar/<name>` → `/opt/rpm/{deps,pkg}/...`) paired with mandatory ad-hoc `codesign --force --sign -`.
+
+---
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

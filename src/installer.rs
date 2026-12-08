@@ -54,6 +54,8 @@ pub struct BatchInstallTask {
     pub name: String,
     pub package_type: PackageType,
     pub bundle_name: String,
+    pub suite_dir: Option<String>,
+    pub extra_bundles: Vec<String>,
     pub local_version: Option<String>,
     pub remote_version: String,
     pub download_url: String,
@@ -64,6 +66,7 @@ pub struct BatchInstallTask {
     pub cellar: String,
     pub is_requested: bool,
     pub required_by: Vec<String>,
+    pub patch_binary_prefixes: bool,
 }
 
 impl Default for BatchInstallTask {
@@ -72,6 +75,8 @@ impl Default for BatchInstallTask {
             name: String::new(),
             package_type: PackageType::App,
             bundle_name: String::new(),
+            suite_dir: None,
+            extra_bundles: Vec::new(),
             local_version: None,
             remote_version: String::new(),
             download_url: String::new(),
@@ -82,7 +87,65 @@ impl Default for BatchInstallTask {
             cellar: String::new(),
             is_requested: true,
             required_by: Vec::new(),
+            patch_binary_prefixes: false,
         }
+    }
+}
+
+fn ensure_app_suffix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.ends_with(".app") {
+        trimmed.to_string()
+    } else {
+        format!("{}.app", trimmed)
+    }
+}
+
+impl BatchInstallTask {
+    pub fn target_names(&self) -> Vec<String> {
+        if self.package_type == PackageType::Tool {
+            return Vec::new();
+        }
+        if let Some(ref suite) = self.suite_dir {
+            let trimmed = suite.trim();
+            if !trimmed.is_empty() {
+                return vec![trimmed.to_string()];
+            }
+        }
+        let mut names = Vec::new();
+        let mut push_unique = |name: String| {
+            if !names
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+            {
+                names.push(name);
+            }
+        };
+        if !self.bundle_name.trim().is_empty() {
+            push_unique(ensure_app_suffix(&self.bundle_name));
+        } else if !self.name.trim().is_empty() {
+            push_unique(ensure_app_suffix(&self.name));
+        }
+        for extra in &self.extra_bundles {
+            if !extra.trim().is_empty() {
+                push_unique(ensure_app_suffix(extra));
+            }
+        }
+        names
+    }
+
+    pub fn target_paths(&self) -> Vec<PathBuf> {
+        self.target_names()
+            .into_iter()
+            .map(|n| PathBuf::from("/Applications").join(n))
+            .collect()
+    }
+
+    pub fn primary_target_path(&self) -> PathBuf {
+        self.target_paths()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("/Applications").join(&self.name))
     }
 }
 
@@ -195,6 +258,8 @@ pub fn upgrade_pending(
                     name: tool_rec.name.clone(),
                     package_type: PackageType::Tool,
                     bundle_name: String::new(),
+                    suite_dir: None,
+                    extra_bundles: Vec::new(),
                     local_version: existing.filter(|e| e.managed).map(|e| e.local_version.clone()),
                     remote_version: node.pkg_version,
                     download_url: node.bottle_file.url,
@@ -211,6 +276,7 @@ pub fn upgrade_pending(
                         .map(|e| e.installed_on_request)
                         .unwrap_or(is_self && app.installed_on_request),
                     required_by: node.required_by,
+                    patch_binary_prefixes: false,
                 });
             }
             continue;
@@ -221,6 +287,10 @@ pub fn upgrade_pending(
         let bundle_name = matching_recipe
             .map(|r| r.bundle_name.clone())
             .unwrap_or_else(|| app.name.clone());
+        let suite_dir = matching_recipe.and_then(|r| r.suite_dir.clone());
+        let extra_bundles = matching_recipe
+            .map(|r| r.extra_bundles.clone())
+            .unwrap_or_default();
         let quarantine_strip =
             matching_recipe.map(|r| r.quarantine_strip).unwrap_or(true) || force_quarantine_strip;
         let expected_sha256 = matching_recipe
@@ -234,12 +304,15 @@ pub fn upgrade_pending(
             name: app.name.clone(),
             package_type: PackageType::App,
             bundle_name,
+            suite_dir,
+            extra_bundles,
             local_version: Some(app.local_version.clone()),
             remote_version: app.remote_version.clone(),
             download_url: app.download_url.clone(),
             expected_sha256,
             quarantine_strip,
             origin_badge,
+            recipe: matching_recipe.cloned(),
             ..Default::default()
         });
     }
@@ -269,6 +342,47 @@ pub fn upgrade_pending(
     Ok(count)
 }
 
+pub(crate) fn check_unmanaged_app_targets(
+    pkg_name: &str,
+    install_hint: &str,
+    targets: &[PathBuf],
+    extra_managed_keys: &[&str],
+) -> Result<(), String> {
+    let mut keys: Vec<String> = vec![pkg_name.to_string()];
+    for k in extra_managed_keys {
+        if !k.trim().is_empty() {
+            keys.push((*k).to_string());
+        }
+    }
+    for target in targets {
+        if let Some(fname) = target.file_name().and_then(|s| s.to_str()) {
+            keys.push(fname.to_string());
+            if let Some(stem) = fname.strip_suffix(".app") {
+                keys.push(stem.to_string());
+            }
+        }
+        let is_managed = keys.iter().any(|k| cache::was_managed(k));
+        if target.exists() && !is_managed {
+            let target_disp = target.display();
+            return Err(format!(
+                "'{}' is already installed at {} but is not managed by rpm.\n\
+                 For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
+                 To manage '{}' with rpm:\n  \
+                 1. Uninstall or remove '{}' (e.g. drag to Trash or run: rm -rf '{}')\n  \
+                 2. Reinstall via rpm: {} install {}",
+                pkg_name,
+                target_disp,
+                pkg_name,
+                target_disp,
+                target_disp,
+                paths::runner_cmd(),
+                install_hint
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Installs a batch of resolved recipes using the unified two-phase Download → Install tree pipeline.
 pub fn install_recipes_batch(
     items: &[(Recipe, String, String)],
@@ -285,33 +399,13 @@ pub fn install_recipes_batch(
     for (recipe, remote_version, download_url) in items {
         check_conflicting_apps(recipe, &all_recipes)?;
 
-        let clean_bundle = if recipe.bundle_name.ends_with(".app") {
-            recipe.bundle_name.clone()
-        } else {
-            format!("{}.app", recipe.bundle_name)
-        };
-        let target = PathBuf::from(format!("/Applications/{}", clean_bundle));
-        if target.exists() && !cache::was_managed(&recipe.name) {
-            let alias = recipe
-                .aliases
-                .first()
-                .map(|s| s.as_str())
-                .unwrap_or(&recipe.name);
-            return Err(format!(
-                "'{}' is already installed at /Applications/{} but is not managed by rpm.\n\
-                 For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
-                 To manage '{}' with rpm:\n  \
-                 1. Uninstall or remove '/Applications/{}' (e.g. drag to Trash or run: rm -rf '/Applications/{}')\n  \
-                 2. Reinstall via rpm: {} install {}",
-                recipe.name,
-                clean_bundle,
-                recipe.name,
-                clean_bundle,
-                clean_bundle,
-                paths::runner_cmd(),
-                alias
-            ));
-        }
+        let alias = recipe
+            .aliases
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or(&recipe.name);
+        let targets = recipe.install_target_paths();
+        check_unmanaged_app_targets(&recipe.name, alias, &targets, &[&recipe.bundle_name])?;
 
         let dynamic_cask_sha = if recipe.sha256.is_none() {
             if let SourceConfig::HomebrewCask { cask } = &recipe.source {
@@ -330,6 +424,8 @@ pub fn install_recipes_batch(
             name: recipe.name.clone(),
             package_type: recipe.package_type,
             bundle_name: recipe.bundle_name.clone(),
+            suite_dir: recipe.suite_dir.clone(),
+            extra_bundles: recipe.extra_bundles.clone(),
             local_version: None,
             remote_version: remote_version.clone(),
             download_url: download_url.clone(),
@@ -368,31 +464,13 @@ pub fn execute_batch_pipeline(
         if task.package_type == PackageType::Tool {
             continue;
         }
-        let clean_bundle = if task.bundle_name.ends_with(".app") {
-            task.bundle_name.clone()
-        } else {
-            format!("{}.app", task.bundle_name)
-        };
-        let target = PathBuf::from(format!("/Applications/{}", clean_bundle));
-        if target.exists()
-            && !cache::was_managed(&task.name)
-            && !cache::was_managed(&task.bundle_name)
-        {
-            return Err(format!(
-                "'{}' is already installed at /Applications/{} but is not managed by rpm.\n\
-                 For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
-                 To manage '{}' with rpm:\n  \
-                 1. Uninstall or remove '/Applications/{}' (e.g. drag to Trash or run: rm -rf '/Applications/{}')\n  \
-                 2. Reinstall via rpm: {} install {}",
-                task.name,
-                clean_bundle,
-                task.name,
-                clean_bundle,
-                clean_bundle,
-                paths::runner_cmd(),
-                task.name.to_lowercase()
-            ));
-        }
+        let alias = task
+            .recipe
+            .as_ref()
+            .and_then(|r| r.aliases.first().map(|s| s.as_str()))
+            .unwrap_or(&task.name);
+        let targets = task.target_paths();
+        check_unmanaged_app_targets(&task.name, alias, &targets, &[&task.bundle_name])?;
     }
 
     let mut transcript = TreeTranscript::new();
@@ -465,16 +543,19 @@ pub fn execute_batch_pipeline(
             transcript.println(format_tree_branch_header(branch, task, is_upgrade, false));
 
             let install_res = match task.package_type {
-                PackageType::App => install_extracted_bundle_in_tree(
+                PackageType::App => install_extracted_targets_in_tree(
                     &archive_path,
+                    &task.name,
                     &task.bundle_name,
+                    task.suite_dir.as_deref(),
+                    &task.extra_bundles,
                     task.quarantine_strip,
                     verbose,
                     bar_indent,
                     &mut transcript,
                 )
                 .map(|()| {
-                    local::set_bundle_rpm_version(&task.bundle_name, &task.remote_version);
+                    local::set_path_rpm_version(&task.primary_target_path(), &task.remote_version);
                     if let Err(e) = mark_managed(
                         &task.name,
                         &task.remote_version,
@@ -505,6 +586,7 @@ pub fn execute_batch_pipeline(
                             sha256_hash.clone(),
                             task.is_requested,
                             &task.required_by,
+                            task.patch_binary_prefixes,
                         )
                     });
                     match res {
@@ -575,10 +657,19 @@ pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(),
         if other.name.eq_ignore_ascii_case(&recipe.name) && other.package_type == recipe.package_type {
             continue;
         }
-        let conflicts_with_this = other
-            .conflicting_applications
-            .iter()
-            .any(|c| recipe.matches(c) || (!recipe.bundle_name.is_empty() && c.eq_ignore_ascii_case(&recipe.bundle_name)));
+        let conflicts_with_this = other.conflicting_applications.iter().any(|c| {
+            recipe.matches(c)
+                || (!recipe.bundle_name.is_empty() && c.eq_ignore_ascii_case(&recipe.bundle_name))
+                || recipe
+                    .suite_dir
+                    .as_ref()
+                    .map(|s| c.eq_ignore_ascii_case(s))
+                    .unwrap_or(false)
+                || recipe
+                    .extra_bundles
+                    .iter()
+                    .any(|b| c.eq_ignore_ascii_case(b))
+        });
         if conflicts_with_this {
             if other.is_tool() {
                 if cache::was_managed_by_type(&other.name, PackageType::Tool) {
@@ -592,14 +683,12 @@ pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(),
                 }
                 continue;
             }
-            let other_installed =
-                local::get_recipe_local_version(other).is_some() || other.app_path().exists();
+            let other_targets = other.install_target_paths();
+            let other_installed = local::get_recipe_local_version(other).is_some()
+                || other_targets.iter().any(|p| p.exists());
             if other_installed {
-                let clean_bundle = if other.bundle_name.ends_with(".app") {
-                    other.bundle_name.clone()
-                } else {
-                    format!("{}.app", other.bundle_name)
-                };
+                let target_path = other.primary_install_path();
+                let target_disp = target_path.display().to_string();
                 let is_managed = cache::was_managed(&other.name);
                 let uninstall_hint = if is_managed {
                     let alias = other
@@ -614,13 +703,13 @@ pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(),
                     )
                 } else {
                     format!(
-                        "To resolve this, remove it first:\n  rm -rf '/Applications/{}'",
-                        clean_bundle
+                        "To resolve this, remove it first:\n  rm -rf '{}'",
+                        target_disp
                     )
                 };
                 return Err(format!(
-                    "Cannot install '{}' because conflicting application '{}' is currently installed at /Applications/{}.\n{}",
-                    recipe.name, other.name, clean_bundle, uninstall_hint
+                    "Cannot install '{}' because conflicting application '{}' is currently installed at {}.\n{}",
+                    recipe.name, other.name, target_disp, uninstall_hint
                 ));
             }
         }
@@ -643,14 +732,12 @@ fn check_one_conflict(recipe: &Recipe, conflict: &str, recipes: &[Recipe]) -> Op
             }
             return None;
         }
+        let target_paths = target_recipe.install_target_paths();
         let is_installed = local::get_recipe_local_version(target_recipe).is_some()
-            || target_recipe.app_path().exists();
+            || target_paths.iter().any(|p| p.exists());
         if is_installed {
-            let clean_bundle = if target_recipe.bundle_name.ends_with(".app") {
-                target_recipe.bundle_name.clone()
-            } else {
-                format!("{}.app", target_recipe.bundle_name)
-            };
+            let target_path = target_recipe.primary_install_path();
+            let target_disp = target_path.display().to_string();
             let is_managed = cache::was_managed(&target_recipe.name);
             let uninstall_hint = if is_managed {
                 let alias = target_recipe
@@ -665,13 +752,13 @@ fn check_one_conflict(recipe: &Recipe, conflict: &str, recipes: &[Recipe]) -> Op
                 )
             } else {
                 format!(
-                    "To resolve this, remove it first:\n  rm -rf '/Applications/{}'",
-                    clean_bundle
+                    "To resolve this, remove it first:\n  rm -rf '{}'",
+                    target_disp
                 )
             };
             return Some(format!(
-                "Cannot install '{}' because conflicting application '{}' is currently installed at /Applications/{}.\n{}",
-                recipe.name, target_recipe.name, clean_bundle, uninstall_hint
+                "Cannot install '{}' because conflicting application '{}' is currently installed at {}.\n{}",
+                recipe.name, target_recipe.name, target_disp, uninstall_hint
             ));
         }
     } else {
@@ -789,47 +876,113 @@ pub fn uninstall_app(name: &str) -> Result<(), String> {
     }
 
     let recipes = recipe::load_recipes().unwrap_or_default();
-    let bundle_name = recipe::find_recipe(name, &recipes)
-        .map(|r| r.bundle_name.clone())
-        .unwrap_or_else(|| {
-            let canonical = entry.as_ref().map(|a| a.name.as_str()).unwrap_or(name);
-            if canonical.ends_with(".app") {
-                canonical.to_string()
-            } else {
-                format!("{}.app", canonical)
-            }
-        });
-
-    let target = PathBuf::from(format!("/Applications/{}", bundle_name));
-
-    if local::is_app_running(&bundle_name) {
-        println!("  ⚠️  Warning: {} is currently running.", bundle_name);
-        println!("     Requesting application to quit...");
-        let _ = local::request_quit(&bundle_name);
-        std::thread::sleep(Duration::from_millis(500));
-    }
-
-    if target.exists() {
-        println!(
-            "\x1b[1;34m==>\x1b[0m Removing \x1b[1m{}\x1b[0m...",
-            target.display()
-        );
-        local::unregister_app_from_system(&target);
-        fs::remove_dir_all(&target).map_err(|e| {
-            format!(
-                "Failed to remove {}: {}\n(You may need to quit the app or check permissions.)",
-                target.display(),
-                e
-            )
-        })?;
-    } else {
-        println!(
-            "\x1b[33mwarning:\x1b[0m {} was not present; clearing managed state anyway.",
-            target.display()
-        );
-    }
-
     let canonical = entry.as_ref().map(|a| a.name.as_str()).unwrap_or(name);
+    let matched_recipe = recipe::find_recipe_by_type(name, &recipes, PackageType::App)
+        .or_else(|| recipe::find_recipe_by_type(canonical, &recipes, PackageType::App))
+        .or_else(|| recipe::find_recipe(name, &recipes))
+        .or_else(|| recipe::find_recipe(canonical, &recipes));
+
+    if let Some(r) = matched_recipe {
+        if r.is_suite() {
+            let target = r.primary_install_path();
+            let running = local::is_suite_running(&target);
+            if !running.is_empty() {
+                for app in &running {
+                    println!("  ⚠️  Warning: {} is currently running.", app);
+                    println!("     Requesting application to quit...");
+                    let _ = local::request_quit(app);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if target.exists() {
+                println!(
+                    "\x1b[1;34m==>\x1b[0m Removing suite \x1b[1m{}\x1b[0m...",
+                    target.display()
+                );
+                local::unregister_suite_from_system(&target);
+                fs::remove_dir_all(&target).map_err(|e| {
+                    format!(
+                        "Failed to remove {}: {}\n(You may need to quit the app or check permissions.)",
+                        target.display(),
+                        e
+                    )
+                })?;
+            } else {
+                println!(
+                    "\x1b[33mwarning:\x1b[0m {} was not present; clearing managed state anyway.",
+                    target.display()
+                );
+            }
+        } else {
+            let targets = r.install_target_paths();
+            for target in &targets {
+                let bname = target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&r.bundle_name);
+                if local::is_app_running(bname) {
+                    println!("  ⚠️  Warning: {} is currently running.", bname);
+                    println!("     Requesting application to quit...");
+                    let _ = local::request_quit(bname);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if target.exists() {
+                    println!(
+                        "\x1b[1;34m==>\x1b[0m Removing \x1b[1m{}\x1b[0m...",
+                        target.display()
+                    );
+                    local::unregister_app_from_system(target);
+                    fs::remove_dir_all(target).map_err(|e| {
+                        format!(
+                            "Failed to remove {}: {}\n(You may need to quit the app or check permissions.)",
+                            target.display(),
+                            e
+                        )
+                    })?;
+                } else {
+                    println!(
+                        "\x1b[33mwarning:\x1b[0m {} was not present; clearing managed state anyway.",
+                        target.display()
+                    );
+                }
+            }
+        }
+    } else {
+        let legacy_bundle = if canonical.ends_with(".app") {
+            canonical.to_string()
+        } else {
+            format!("{}.app", canonical)
+        };
+        let target = PathBuf::from(format!("/Applications/{}", legacy_bundle));
+
+        if local::is_app_running(&legacy_bundle) {
+            println!("  ⚠️  Warning: {} is currently running.", legacy_bundle);
+            println!("     Requesting application to quit...");
+            let _ = local::request_quit(&legacy_bundle);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        if target.exists() {
+            println!(
+                "\x1b[1;34m==>\x1b[0m Removing \x1b[1m{}\x1b[0m...",
+                target.display()
+            );
+            local::unregister_app_from_system(&target);
+            fs::remove_dir_all(&target).map_err(|e| {
+                format!(
+                    "Failed to remove {}: {}\n(You may need to quit the app or check permissions.)",
+                    target.display(),
+                    e
+                )
+            })?;
+        } else {
+            println!(
+                "\x1b[33mwarning:\x1b[0m {} was not present; clearing managed state anyway.",
+                target.display()
+            );
+        }
+    }
+
     if let Some(app) = cache.find_mut(canonical) {
         app.managed = false;
         app.local_version = "Not Installed".to_string();
@@ -839,8 +992,6 @@ pub fn uninstall_app(name: &str) -> Result<(), String> {
     cache::save_cache(&cache)?;
 
     // If this was an auto-generated Homebrew cask recipe, remove the recipe file from disk
-    let matched_recipe = recipe::find_recipe(name, &recipes)
-        .or_else(|| recipe::find_recipe(canonical, &recipes));
     if let Some(r) = matched_recipe {
         recipe::remove_cask_recipe(r);
     } else {
@@ -859,11 +1010,15 @@ pub fn uninstall_app(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Unpacks a downloaded archive in staging, validates its `.app` structure, strips quarantine,
+/// Unpacks a downloaded archive in staging, validates its `.app` / suite structure, strips quarantine,
 /// and atomically installs it to `/Applications` while rendering an `InstallProgress` bar in the tree.
-fn install_extracted_bundle_in_tree(
+#[allow(clippy::too_many_arguments)]
+fn install_extracted_targets_in_tree(
     archive_path: &Path,
+    pkg_name: &str,
     bundle_name: &str,
+    suite_dir: Option<&str>,
+    extra_bundles: &[String],
     quarantine_strip: bool,
     verbose: bool,
     bar_indent: &'static str,
@@ -873,36 +1028,71 @@ fn install_extracted_bundle_in_tree(
     let mut install_progress =
         InstallProgress::with_tree(initial_estimate, bar_indent, Some(transcript));
 
+    let extract_key = suite_dir
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if !bundle_name.trim().is_empty() {
+                Some(bundle_name)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(pkg_name);
+    let sanitized_key = sanitize(extract_key);
+    let is_suite = suite_dir.map(|s| !s.trim().is_empty()).unwrap_or(false);
+
     let pipeline_result = (|| -> Result<u64, String> {
-        let (staged_app, app_bytes) = extract_app_bundle(
+        let (staged_items, total_bytes) = extract_app_targets(
             archive_path,
+            &sanitized_key,
             bundle_name,
+            suite_dir,
+            extra_bundles,
             verbose,
             bar_indent,
             &mut install_progress,
         )?;
-        local::validate_app_bundle(&staged_app)?;
 
-        if app_bytes > 0 {
-            install_progress.set_total(app_bytes);
-            install_progress.set_installed_bytes((app_bytes * 96) / 100);
+        if total_bytes > 0 {
+            install_progress.set_total(total_bytes);
+            install_progress.set_installed_bytes((total_bytes * 96) / 100);
         }
 
-        install_app_bundle_atomic(
-            &staged_app,
-            bundle_name,
+        // Defense-in-depth unmanaged check before touching /Applications
+        let apps_dir = Path::new("/Applications");
+        for (target_name, _) in &staged_items {
+            let target = apps_dir.join(target_name);
+            let stem = target_name.strip_suffix(".app").unwrap_or(target_name);
+            if target.exists()
+                && !cache::was_managed(pkg_name)
+                && !cache::was_managed(target_name)
+                && !cache::was_managed(stem)
+                && !cache::was_managed(bundle_name)
+            {
+                return Err(format!(
+                    "Target /Applications/{} already exists and is not managed by rpm. Refusing to overwrite.",
+                    target_name
+                ));
+            }
+        }
+
+        install_staged_targets_atomic_in_dir(
+            apps_dir,
+            &staged_items,
+            is_suite,
             quarantine_strip,
             verbose,
             bar_indent,
             &mut install_progress,
-            app_bytes,
+            total_bytes,
+            true,
         )?;
 
-        Ok(app_bytes)
+        Ok(total_bytes)
     })();
 
     // Clean extract workspace; keep the downloaded archive in staging for cache/rollback
-    let extract_root = staging_path().join(format!("extract-{}", sanitize(bundle_name)));
+    let extract_root = staging_path().join(format!("extract-{}", sanitized_key));
     let _ = fs::remove_dir_all(&extract_root);
 
     match pipeline_result {
@@ -932,28 +1122,9 @@ fn install_bundle_pipeline(
         return Err("No download URL provided".to_string());
     }
 
-    let clean_bundle = if bundle_name.ends_with(".app") {
-        bundle_name.to_string()
-    } else {
-        format!("{}.app", bundle_name)
-    };
+    let clean_bundle = ensure_app_suffix(bundle_name);
     let target = PathBuf::from(format!("/Applications/{}", clean_bundle));
-    if target.exists() && !cache::was_managed(name) && !cache::was_managed(bundle_name) {
-        return Err(format!(
-            "'{}' is already installed at /Applications/{} but is not managed by rpm.\n\
-             For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
-             To manage '{}' with rpm:\n  \
-             1. Uninstall or remove '/Applications/{}' (e.g. drag to Trash or run: rm -rf '/Applications/{}')\n  \
-             2. Reinstall via rpm: {} install {}",
-            name,
-            clean_bundle,
-            name,
-            clean_bundle,
-            clean_bundle,
-            paths::runner_cmd(),
-            name.to_lowercase()
-        ));
-    }
+    check_unmanaged_app_targets(name, &name.to_lowercase(), &[target], &[bundle_name])?;
 
     let mut transcript = TreeTranscript::new();
     let (archive_path, sha256_hash) = download_for_app_in_tree(
@@ -967,9 +1138,12 @@ fn install_bundle_pipeline(
         &mut transcript,
     )?;
 
-    install_extracted_bundle_in_tree(
+    install_extracted_targets_in_tree(
         &archive_path,
+        name,
         bundle_name,
+        None,
+        &[],
         quarantine_strip,
         verbose,
         TREE_LAST_INDENT,
@@ -1399,14 +1573,70 @@ fn wait_child_with_dir_progress(
     }
 }
 
-/// Extracts `.dmg`, `.zip`, `.tar.gz`, or `.tar.xz` into staging and returns `(staged_app_path, app_bytes)`.
-fn extract_app_bundle(
-    archive: &Path,
+/// Collects target `.app` bundle names (deduplicated case-insensitively) when not installing a suite.
+fn collect_bundle_names(bundle_name: &str, extra_bundles: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean = ensure_app_suffix(trimmed);
+        if !names
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&clean))
+        {
+            names.push(clean);
+        }
+    };
+    push_unique(bundle_name);
+    for extra in extra_bundles {
+        push_unique(extra);
+    }
+    names
+}
+
+/// Locates staged suite or `.app` targets inside an extracted archive root.
+fn locate_extracted_targets(
+    root: &Path,
     bundle_name: &str,
+    suite_dir: Option<&str>,
+    extra_bundles: &[String],
+) -> Result<(Vec<(String, PathBuf)>, u64), String> {
+    if let Some(suite) = suite_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let staged = find_suite_dir(root, suite)?;
+        let bytes = compute_dir_size(&staged);
+        return Ok((vec![(suite.to_string(), staged)], bytes));
+    }
+
+    let names = collect_bundle_names(bundle_name, extra_bundles);
+    if names.is_empty() {
+        return Err("No target bundle or suite_dir specified in recipe".to_string());
+    }
+
+    let mut items = Vec::with_capacity(names.len());
+    let mut total_bytes = 0u64;
+    for target_name in names {
+        let staged = find_app_bundle(root, &target_name)?;
+        total_bytes = total_bytes.saturating_add(compute_dir_size(&staged));
+        items.push((target_name, staged));
+    }
+    Ok((items, total_bytes))
+}
+
+/// Extracts `.dmg`, `.zip`, `.tar.gz`, or `.tar.xz` into staging and returns
+/// `([(target_name, staged_path), ...], total_bytes)`.
+#[allow(clippy::too_many_arguments)]
+fn extract_app_targets(
+    archive: &Path,
+    sanitized_key: &str,
+    bundle_name: &str,
+    suite_dir: Option<&str>,
+    extra_bundles: &[String],
     verbose: bool,
     bar_indent: &'static str,
     progress: &mut InstallProgress,
-) -> Result<(PathBuf, u64), String> {
+) -> Result<(Vec<(String, PathBuf)>, u64), String> {
     let name_lower = archive
         .file_name()
         .and_then(|f| f.to_str())
@@ -1414,13 +1644,53 @@ fn extract_app_bundle(
         .to_lowercase();
 
     if name_lower.ends_with(".dmg") {
-        extract_dmg(archive, bundle_name, verbose, bar_indent, progress)
+        extract_dmg_targets(
+            archive,
+            sanitized_key,
+            bundle_name,
+            suite_dir,
+            extra_bundles,
+            verbose,
+            bar_indent,
+            progress,
+        )
     } else if name_lower.ends_with(".zip") {
-        extract_zip(archive, bundle_name, verbose, bar_indent, progress)
+        extract_zip_targets(
+            archive,
+            sanitized_key,
+            bundle_name,
+            suite_dir,
+            extra_bundles,
+            verbose,
+            bar_indent,
+            progress,
+        )
     } else if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
-        extract_tar_gz(archive, bundle_name, verbose, bar_indent, progress)
+        extract_tar_targets(
+            archive,
+            "-xzf",
+            "TAR.GZ",
+            sanitized_key,
+            bundle_name,
+            suite_dir,
+            extra_bundles,
+            verbose,
+            bar_indent,
+            progress,
+        )
     } else if name_lower.ends_with(".tar.xz") {
-        extract_tar_xz(archive, bundle_name, verbose, bar_indent, progress)
+        extract_tar_targets(
+            archive,
+            "-xJf",
+            "TAR.XZ",
+            sanitized_key,
+            bundle_name,
+            suite_dir,
+            extra_bundles,
+            verbose,
+            bar_indent,
+            progress,
+        )
     } else {
         Err(format!(
             "Unsupported archive type in '{}'. Expected .dmg, .zip, .tar.gz, or .tar.xz",
@@ -1429,14 +1699,18 @@ fn extract_app_bundle(
     }
 }
 
-fn extract_dmg(
+#[allow(clippy::too_many_arguments)]
+fn extract_dmg_targets(
     dmg: &Path,
+    sanitized_key: &str,
     bundle_name: &str,
+    suite_dir: Option<&str>,
+    extra_bundles: &[String],
     verbose: bool,
     bar_indent: &'static str,
     progress: &mut InstallProgress,
-) -> Result<(PathBuf, u64), String> {
-    let mount = staging_path().join(format!("mnt-{}", sanitize(bundle_name)));
+) -> Result<(Vec<(String, PathBuf)>, u64), String> {
+    let mount = staging_path().join(format!("mnt-{}", sanitized_key));
     let _ = fs::remove_dir_all(&mount);
     fs::create_dir_all(&mount).map_err(|e| format!("Failed to create mount point: {}", e))?;
 
@@ -1496,38 +1770,59 @@ fn extract_dmg(
     }
 
     let result = (|| {
-        let app_src = find_app_bundle(&mount, bundle_name)?;
-        let app_bytes = compute_dir_size(&app_src);
-        if app_bytes > 0 {
-            progress.set_total(app_bytes);
+        let sources: Vec<(String, PathBuf)> =
+            if let Some(suite) = suite_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                let src = find_suite_dir(&mount, suite)?;
+                vec![(suite.to_string(), src)]
+            } else {
+                let names = collect_bundle_names(bundle_name, extra_bundles);
+                if names.is_empty() {
+                    return Err("No target bundle or suite_dir specified in recipe".to_string());
+                }
+                let mut list = Vec::with_capacity(names.len());
+                for target_name in names {
+                    let src = find_app_bundle(&mount, &target_name)?;
+                    list.push((target_name, src));
+                }
+                list
+            };
+
+        let total_src_bytes: u64 = sources
+            .iter()
+            .map(|(_, p)| compute_dir_size(p))
+            .fold(0u64, u64::saturating_add);
+        if total_src_bytes > 0 {
+            progress.set_total(total_src_bytes);
         }
 
-        let extract_root = staging_path().join(format!("extract-{}", sanitize(bundle_name)));
+        let extract_root = staging_path().join(format!("extract-{}", sanitized_key));
         let _ = fs::remove_dir_all(&extract_root);
         fs::create_dir_all(&extract_root)
             .map_err(|e| format!("Failed to create extract dir: {}", e))?;
 
-        let clean_name = if bundle_name.ends_with(".app") {
-            bundle_name.to_string()
-        } else {
-            format!("{}.app", bundle_name)
-        };
-        let staged = extract_root.join(clean_name);
-        if verbose {
-            progress.println(&format!(
-                "{}📂 Staging {} → {}...",
-                bar_indent,
-                bundle_name,
-                staged.display()
-            ));
+        let mut staged_items = Vec::with_capacity(sources.len());
+        let mut staged_bytes = 0u64;
+        for (target_name, src) in sources {
+            let staged = extract_root.join(&target_name);
+            if verbose {
+                progress.println(&format!(
+                    "{}📂 Staging {} → {}...",
+                    bar_indent,
+                    target_name,
+                    staged.display()
+                ));
+            }
+            ditto_copy_with_progress(&src, &staged, progress)?;
+            staged_bytes = staged_bytes.saturating_add(compute_dir_size(&staged));
+            staged_items.push((target_name, staged));
         }
-        ditto_copy_with_progress(&app_src, &staged, progress)?;
-        let final_bytes = if app_bytes > 0 {
-            app_bytes
+
+        let final_bytes = if total_src_bytes > 0 {
+            total_src_bytes
         } else {
-            compute_dir_size(&staged)
+            staged_bytes
         };
-        Ok((staged, final_bytes))
+        Ok((staged_items, final_bytes))
     })();
 
     // Always detach cleanly
@@ -1539,14 +1834,18 @@ fn extract_dmg(
     result
 }
 
-fn extract_zip(
+#[allow(clippy::too_many_arguments)]
+fn extract_zip_targets(
     zip: &Path,
+    sanitized_key: &str,
     bundle_name: &str,
+    suite_dir: Option<&str>,
+    extra_bundles: &[String],
     verbose: bool,
     bar_indent: &'static str,
     progress: &mut InstallProgress,
-) -> Result<(PathBuf, u64), String> {
-    let extract_root = staging_path().join(format!("extract-{}", sanitize(bundle_name)));
+) -> Result<(Vec<(String, PathBuf)>, u64), String> {
+    let extract_root = staging_path().join(format!("extract-{}", sanitized_key));
     let _ = fs::remove_dir_all(&extract_root);
     fs::create_dir_all(&extract_root)
         .map_err(|e| format!("Failed to create extract dir: {}", e))?;
@@ -1573,34 +1872,39 @@ fn extract_zip(
 
     wait_child_with_dir_progress(child, &extract_root, progress, "ditto failed to extract zip")?;
 
-    let staged = find_app_bundle(&extract_root, bundle_name)?;
-    let app_bytes = compute_dir_size(&staged);
-    Ok((staged, app_bytes))
+    locate_extracted_targets(&extract_root, bundle_name, suite_dir, extra_bundles)
 }
 
-fn extract_tar_gz(
+#[allow(clippy::too_many_arguments)]
+fn extract_tar_targets(
     tar: &Path,
+    tar_flag: &str,
+    label: &str,
+    sanitized_key: &str,
     bundle_name: &str,
+    suite_dir: Option<&str>,
+    extra_bundles: &[String],
     verbose: bool,
     bar_indent: &'static str,
     progress: &mut InstallProgress,
-) -> Result<(PathBuf, u64), String> {
-    let extract_root = staging_path().join(format!("extract-{}", sanitize(bundle_name)));
+) -> Result<(Vec<(String, PathBuf)>, u64), String> {
+    let extract_root = staging_path().join(format!("extract-{}", sanitized_key));
     let _ = fs::remove_dir_all(&extract_root);
     fs::create_dir_all(&extract_root)
         .map_err(|e| format!("Failed to create extract dir: {}", e))?;
 
     if verbose {
         progress.println(&format!(
-            "{}📦 Extracting TAR.GZ archive: {} → {}...",
+            "{}📦 Extracting {} archive: {} → {}...",
             bar_indent,
+            label,
             tar.display(),
             extract_root.display()
         ));
     }
     let child = Command::new("tar")
         .args([
-            "-xzf",
+            tar_flag,
             tar.to_str().unwrap_or_default(),
             "-C",
             extract_root.to_str().unwrap_or_default(),
@@ -1608,52 +1912,83 @@ fn extract_tar_gz(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to run tar for tar.gz: {}", e))?;
+        .map_err(|e| format!("Failed to run tar for {}: {}", label, e))?;
 
-    wait_child_with_dir_progress(child, &extract_root, progress, "tar failed to extract tar.gz")?;
+    wait_child_with_dir_progress(
+        child,
+        &extract_root,
+        progress,
+        &format!("tar failed to extract {}", label),
+    )?;
 
-    let staged = find_app_bundle(&extract_root, bundle_name)?;
-    let app_bytes = compute_dir_size(&staged);
-    Ok((staged, app_bytes))
+    locate_extracted_targets(&extract_root, bundle_name, suite_dir, extra_bundles)
 }
 
-fn extract_tar_xz(
-    tar: &Path,
-    bundle_name: &str,
-    verbose: bool,
-    bar_indent: &'static str,
-    progress: &mut InstallProgress,
-) -> Result<(PathBuf, u64), String> {
-    let extract_root = staging_path().join(format!("extract-{}", sanitize(bundle_name)));
-    let _ = fs::remove_dir_all(&extract_root);
-    fs::create_dir_all(&extract_root)
-        .map_err(|e| format!("Failed to create extract dir: {}", e))?;
-
-    if verbose {
-        progress.println(&format!(
-            "{}📦 Extracting TAR.XZ archive: {} → {}...",
-            bar_indent,
-            tar.display(),
-            extract_root.display()
-        ));
+/// Finds a non-symlink suite directory (e.g. `KiCad`) under `root`, skipping `.app` bundles.
+fn find_suite_dir(root: &Path, suite_name: &str) -> Result<PathBuf, String> {
+    let clean = suite_name.trim().trim_matches('/');
+    let preferred = root.join(clean);
+    if fs::symlink_metadata(&preferred)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+    {
+        return Ok(preferred);
     }
-    let child = Command::new("tar")
-        .args([
-            "-xJf",
-            tar.to_str().unwrap_or_default(),
-            "-C",
-            extract_root.to_str().unwrap_or_default(),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to run tar for tar.xz: {}", e))?;
 
-    wait_child_with_dir_progress(child, &extract_root, progress, "tar failed to extract tar.xz")?;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                        if !fname.ends_with(".app") && fname.eq_ignore_ascii_case(clean) {
+                            return Ok(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    let staged = find_app_bundle(&extract_root, bundle_name)?;
-    let app_bytes = compute_dir_size(&staged);
-    Ok((staged, app_bytes))
+    find_suite_dir_walk(root, clean, 0)?
+        .ok_or_else(|| format!("Could not find suite directory '{}' inside archive", clean))
+}
+
+fn find_suite_dir_walk(
+    dir: &Path,
+    suite_name: &str,
+    depth: usize,
+) -> Result<Option<PathBuf>, String> {
+    if depth > 4 {
+        return Ok(None);
+    }
+
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if fname.ends_with(".app") || fname.starts_with('.') {
+            continue;
+        }
+        if fname.eq_ignore_ascii_case(suite_name) {
+            return Ok(Some(path));
+        }
+        if let Some(found) = find_suite_dir_walk(&path, suite_name, depth + 1)? {
+            return Ok(Some(found));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Finds the target `.app` bundle under `root`, with shallow recursive search.
@@ -1788,56 +2123,77 @@ fn move_or_copy_bundle(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Atomically installs the staged bundle to `/Applications/<bundle_name>`, protecting running apps.
+/// Atomically installs staged `.app` bundles or a suite directory into `applications_dir`,
+/// validating all staged items before touching disk and rolling back all backups on any failure.
 #[allow(clippy::too_many_arguments)]
-fn install_app_bundle_atomic(
-    staged_app: &Path,
-    bundle_name: &str,
+fn install_staged_targets_atomic_in_dir(
+    applications_dir: &Path,
+    staged_items: &[(String, PathBuf)],
+    is_suite: bool,
     quarantine_strip: bool,
     verbose: bool,
     bar_indent: &'static str,
     progress: &mut InstallProgress,
-    app_bytes: u64,
+    total_bytes: u64,
+    register_with_os: bool,
 ) -> Result<(), String> {
-    let clean_bundle = if bundle_name.ends_with(".app") {
-        bundle_name.to_string()
-    } else {
-        format!("{}.app", bundle_name)
-    };
-
-    let target = PathBuf::from(format!("/Applications/{}", clean_bundle));
-    let stem = clean_bundle.strip_suffix(".app").unwrap_or(&clean_bundle);
-    if target.exists() && !cache::was_managed(&clean_bundle) && !cache::was_managed(stem) {
-        return Err(format!(
-            "Target /Applications/{} already exists and is not managed by rpm. Refusing to overwrite.",
-            clean_bundle
-        ));
-    }
-    if verbose {
-        progress.println(&format!("{}🛠  Installing to {}...", bar_indent, target.display()));
+    if staged_items.is_empty() {
+        return Err("No staged bundles or suite directory to install".to_string());
     }
 
-    // 1. Process active check (ALWAYS visible)
-    if local::is_app_running(&clean_bundle) {
-        progress.println(&format!(
-            "{}⚠️  Notice: {} is currently running.",
-            bar_indent, clean_bundle
-        ));
-        progress.println(&format!(
-            "{}   Attempting graceful quit before upgrade...",
-            bar_indent
-        ));
-        let _ = local::request_quit(&clean_bundle);
-        std::thread::sleep(Duration::from_millis(800));
-        if local::is_app_running(&clean_bundle) {
-            progress.println(&format!(
-                "{}   App still active in memory. Utilizing atomic swap to prevent corruption.",
-                bar_indent
-            ));
+    // 1. Pre-flight structure validation across ALL staged items before touching applications_dir
+    for (_target_name, staged_path) in staged_items {
+        if is_suite {
+            local::validate_suite_dir(staged_path)?;
+        } else {
+            local::validate_app_bundle(staged_path)?;
         }
     }
 
-    // 2. Strip quarantine on the staged directory BEFORE moving
+    // 2. Process active check (for /Applications installs)
+    if register_with_os {
+        let mut running_apps: Vec<String> = Vec::new();
+        for (target_name, _) in staged_items {
+            let target = applications_dir.join(target_name);
+            if is_suite {
+                for app in local::is_suite_running(&target) {
+                    if !running_apps.iter().any(|r| r.eq_ignore_ascii_case(&app)) {
+                        running_apps.push(app);
+                    }
+                }
+            } else if local::is_app_running(target_name)
+                && !running_apps
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(target_name))
+            {
+                running_apps.push(target_name.clone());
+            }
+        }
+        if !running_apps.is_empty() {
+            for app in &running_apps {
+                progress.println(&format!(
+                    "{}⚠️  Notice: {} is currently running.",
+                    bar_indent, app
+                ));
+                progress.println(&format!(
+                    "{}   Attempting graceful quit before upgrade...",
+                    bar_indent
+                ));
+                let _ = local::request_quit(app);
+            }
+            std::thread::sleep(Duration::from_millis(800));
+            for app in &running_apps {
+                if local::is_app_running(app) {
+                    progress.println(&format!(
+                        "{}   {} still active in memory. Utilizing atomic swap to prevent corruption.",
+                        bar_indent, app
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Strip quarantine on all staged items before moving into place
     if quarantine_strip {
         if verbose {
             progress.println(&format!(
@@ -1845,75 +2201,121 @@ fn install_app_bundle_atomic(
                 bar_indent
             ));
         }
-        let _ = local::remove_quarantine(staged_app);
-    }
-
-    if app_bytes > 0 {
-        progress.set_installed_bytes((app_bytes * 97) / 100);
-    }
-
-    // 3. Atomic rename backup
-    let backup_path = if target.exists() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let backup = PathBuf::from(format!("/Applications/{}.rpm-backup-{}", clean_bundle, ts));
-        if verbose {
-            progress.println(&format!(
-                "{}🔄 Backing up current install → {}",
-                bar_indent,
-                backup.display()
-            ));
+        for (_name, staged_path) in staged_items {
+            let _ = local::remove_quarantine(staged_path);
         }
-        fs::rename(&target, &backup)
-            .map_err(|e| format!("Failed to rename old installation: {}", e))?;
-        Some(backup)
-    } else {
-        None
-    };
+    }
 
-    // 4. Install staged bundle via fast atomic move (O(1) filesystem relocation)
-    let move_result = move_or_copy_bundle(staged_app, &target);
+    if total_bytes > 0 {
+        progress.set_installed_bytes((total_bytes * 97) / 100);
+    }
 
-    match move_result {
-        Ok(()) => {
-            if app_bytes > 0 {
-                progress.set_installed_bytes((app_bytes * 98) / 100);
-            }
-
-            // Verify bundle structure
-            if let Err(e) = local::validate_app_bundle(&target) {
-                let _ = fs::remove_dir_all(&target);
-                if let Some(ref backup) = backup_path {
-                    let _ = fs::rename(backup, &target);
-                }
-                return Err(format!("Installed bundle validation failed: {}", e));
-            }
-
-            // 5. Ensure quarantine is cleanly stripped from the final /Applications bundle
-            if quarantine_strip {
-                if verbose {
-                    progress.println(&format!(
-                        "{}🛡️  Stripping Apple Gatekeeper quarantine attribute on target...",
-                        bar_indent
-                    ));
-                }
-                let _ = local::remove_quarantine(&target);
-            }
-
-            if app_bytes > 0 {
-                progress.set_installed_bytes((app_bytes * 99) / 100);
-            }
-
-            // 6. Register with macOS Launch Services and Spotlight so app appears in Spotlight & Launchpad immediately
+    // 4. Atomic rename backup of all existing target paths
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged_items.len());
+    for (target_name, _) in staged_items {
+        let target = applications_dir.join(target_name);
+        if verbose {
+            progress.println(&format!("{}🛠  Installing to {}...", bar_indent, target.display()));
+        }
+        if target.exists() {
+            let backup = applications_dir.join(format!("{}.rpm-backup-{}", target_name, ts));
             if verbose {
                 progress.println(&format!(
-                    "{}🔍 Registering application with Launch Services & Spotlight...",
-                    bar_indent
+                    "{}🔄 Backing up current install → {}",
+                    bar_indent,
+                    backup.display()
                 ));
             }
-            if let Err(e) = local::register_app_with_system(&target) {
+            if let Err(e) = fs::rename(&target, &backup) {
+                for (prev_target, prev_backup_opt) in &backups {
+                    if let Some(prev_backup) = prev_backup_opt {
+                        let _ = fs::rename(prev_backup, prev_target);
+                    }
+                }
+                return Err(format!("Failed to rename old installation: {}", e));
+            }
+            backups.push((target, Some(backup)));
+        } else {
+            backups.push((target, None));
+        }
+    }
+
+    // Helper to roll back any newly installed targets and restore all backups
+    let rollback_all = |placed_count: usize, backups: &[(PathBuf, Option<PathBuf>)]| {
+        for (target, _) in backups.iter().take(placed_count) {
+            let _ = fs::remove_dir_all(target);
+        }
+        for (target, backup_opt) in backups {
+            if let Some(backup) = backup_opt {
+                let _ = fs::rename(backup, target);
+            }
+        }
+    };
+
+    // 5. Move staged targets into place and validate each placed target
+    for (idx, ((_target_name, staged_path), (target, _))) in
+        staged_items.iter().zip(backups.iter()).enumerate()
+    {
+        if let Err(err) = move_or_copy_bundle(staged_path, target) {
+            progress.println(&format!(
+                "{}❌ Installation failed. Rolling back to previous install...",
+                bar_indent
+            ));
+            rollback_all(idx + 1, &backups);
+            return Err(format!("Installation failed: {}", err));
+        }
+
+        let validate_res = if is_suite {
+            local::validate_suite_dir(target)
+        } else {
+            local::validate_app_bundle(target)
+        };
+        if let Err(e) = validate_res {
+            rollback_all(idx + 1, &backups);
+            return Err(format!("Installed bundle validation failed: {}", e));
+        }
+    }
+
+    if total_bytes > 0 {
+        progress.set_installed_bytes((total_bytes * 98) / 100);
+    }
+
+    // 6. Ensure quarantine is stripped on final targets
+    if quarantine_strip {
+        if verbose {
+            progress.println(&format!(
+                "{}🛡️  Stripping Apple Gatekeeper quarantine attribute on target...",
+                bar_indent
+            ));
+        }
+        for (target, _) in &backups {
+            let _ = local::remove_quarantine(target);
+        }
+    }
+
+    if total_bytes > 0 {
+        progress.set_installed_bytes((total_bytes * 99) / 100);
+    }
+
+    // 7. Register with Launch Services & Spotlight
+    if register_with_os {
+        if verbose {
+            progress.println(&format!(
+                "{}🔍 Registering application with Launch Services & Spotlight...",
+                bar_indent
+            ));
+        }
+        for (target, _) in &backups {
+            let reg_res = if is_suite {
+                local::register_suite_with_system(target)
+            } else {
+                local::register_app_with_system(target)
+            };
+            if let Err(e) = reg_res {
                 if verbose {
                     progress.println(&format!(
                         "{}⚠️  Launch Services registration notice: {}",
@@ -1921,25 +2323,17 @@ fn install_app_bundle_atomic(
                     ));
                 }
             }
-
-            // 7. Cleanup backup
-            if let Some(ref backup) = backup_path {
-                let _ = fs::remove_dir_all(backup);
-            }
-
-            Ok(())
-        }
-        Err(err) => {
-            if let Some(ref backup) = backup_path {
-                progress.println(&format!(
-                    "{}❌ Installation failed. Rolling back to previous install...",
-                    bar_indent
-                ));
-                let _ = fs::rename(backup, &target);
-            }
-            Err(format!("Installation failed: {}", err))
         }
     }
+
+    // 8. Clean up backups
+    for (_target, backup_opt) in backups {
+        if let Some(backup) = backup_opt {
+            let _ = fs::remove_dir_all(backup);
+        }
+    }
+
+    Ok(())
 }
 
 /// Record that rpm owns this app install in `local/cache.toml`.
@@ -1981,6 +2375,8 @@ mod tests {
             package_type: PackageType::App,
             aliases: vec![name.to_lowercase()],
             bundle_name: bundle.to_string(),
+            suite_dir: None,
+            extra_bundles: Vec::new(),
             homepage: None,
             description: None,
             license: None,
@@ -2170,5 +2566,177 @@ mod tests {
         let sample = "1432 files, 245891234 bytes uncompressed, 98123456 bytes compressed:  60.1%\n";
         assert_eq!(parse_unzip_zt_total(sample), Some(245_891_234));
         assert_eq!(parse_unzip_zt_total("invalid output"), None);
+    }
+
+    fn build_valid_mock_app(dir: &Path, bundle_name: &str, marker: &str) -> PathBuf {
+        let app = dir.join(bundle_name);
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/Info.plist"), "<plist/>").unwrap();
+        fs::write(app.join("Contents/MacOS/bin"), marker).unwrap();
+        app
+    }
+
+    #[test]
+    fn test_find_suite_dir_skips_app_and_finds_nested() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Should skip KiCad.app even if nested, and find lowercase/mixed suite dir
+        let nested = tmp.path().join("MountContent/KiCad");
+        fs::create_dir_all(nested.join("KiCad.app/Contents/MacOS")).unwrap();
+        let top_app = tmp.path().join("unrelated.app");
+        fs::create_dir_all(&top_app).unwrap();
+
+        let found = find_suite_dir(tmp.path(), "kicad").unwrap();
+        assert_eq!(found, nested);
+    }
+
+    #[test]
+    fn test_atomic_suite_install_preserves_symlinks_and_rolls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("Applications");
+        let staging = tmp.path().join("Staging");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+
+        // 1. Fresh suite install with internal symlink
+        let v1_suite = staging.join("v1/KiCad");
+        let v1_app = build_valid_mock_app(&v1_suite, "KiCad.app", "v1-bin");
+        fs::create_dir_all(v1_app.join("Contents/Applications/pcbnew.app/Contents/MacOS")).unwrap();
+        std::os::unix::fs::symlink(
+            "KiCad.app/Contents/Applications/pcbnew.app",
+            v1_suite.join("PCB Editor.app"),
+        )
+        .unwrap();
+
+        let mut progress = InstallProgress::with_tree(None, "     ", None);
+        install_staged_targets_atomic_in_dir(
+            &apps,
+            &[("KiCad".to_string(), v1_suite)],
+            true,
+            false,
+            false,
+            "     ",
+            &mut progress,
+            0,
+            false,
+        )
+        .unwrap();
+
+        let installed_suite = apps.join("KiCad");
+        assert!(installed_suite.join("KiCad.app").is_dir());
+        assert!(fs::symlink_metadata(installed_suite.join("PCB Editor.app"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(installed_suite.join("KiCad.app/Contents/MacOS/bin")).unwrap(),
+            "v1-bin"
+        );
+
+        // 2. Upgrade suite atomically -> v2 replaces v1 without leaving backup behind
+        let v2_suite = staging.join("v2/KiCad");
+        build_valid_mock_app(&v2_suite, "KiCad.app", "v2-bin");
+        install_staged_targets_atomic_in_dir(
+            &apps,
+            &[("KiCad".to_string(), v2_suite)],
+            true,
+            false,
+            false,
+            "     ",
+            &mut progress,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(installed_suite.join("KiCad.app/Contents/MacOS/bin")).unwrap(),
+            "v2-bin"
+        );
+
+        // 3. Invalid staged suite fails pre-flight validation -> existing v2 stays untouched
+        let bad_suite = staging.join("bad/KiCad");
+        fs::create_dir_all(&bad_suite).unwrap();
+        let err = install_staged_targets_atomic_in_dir(
+            &apps,
+            &[("KiCad".to_string(), bad_suite)],
+            true,
+            false,
+            false,
+            "     ",
+            &mut progress,
+            0,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("no valid .app"));
+        assert_eq!(
+            fs::read_to_string(installed_suite.join("KiCad.app/Contents/MacOS/bin")).unwrap(),
+            "v2-bin"
+        );
+    }
+
+    #[test]
+    fn test_atomic_multi_bundle_install_and_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("Applications");
+        let staging = tmp.path().join("Staging");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+
+        // Install v1 of both Main.app and Helper.app
+        let s1_main = build_valid_mock_app(&staging.join("v1"), "Main.app", "main-v1");
+        let s1_help = build_valid_mock_app(&staging.join("v1"), "Helper.app", "help-v1");
+        let mut progress = InstallProgress::with_tree(None, "     ", None);
+        install_staged_targets_atomic_in_dir(
+            &apps,
+            &[
+                ("Main.app".to_string(), s1_main),
+                ("Helper.app".to_string(), s1_help),
+            ],
+            false,
+            false,
+            false,
+            "     ",
+            &mut progress,
+            0,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(apps.join("Main.app/Contents/MacOS/bin")).unwrap(),
+            "main-v1"
+        );
+        assert_eq!(
+            fs::read_to_string(apps.join("Helper.app/Contents/MacOS/bin")).unwrap(),
+            "help-v1"
+        );
+
+        // Attempt upgrade where Main.app is valid but Helper.app is missing -> rolls back safely
+        let s2_main = build_valid_mock_app(&staging.join("v2"), "Main.app", "main-v2");
+        let s2_missing_help = staging.join("v2/Helper.app");
+        let err = install_staged_targets_atomic_in_dir(
+            &apps,
+            &[
+                ("Main.app".to_string(), s2_main),
+                ("Helper.app".to_string(), s2_missing_help),
+            ],
+            false,
+            false,
+            false,
+            "     ",
+            &mut progress,
+            0,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("not a directory"));
+        assert_eq!(
+            fs::read_to_string(apps.join("Main.app/Contents/MacOS/bin")).unwrap(),
+            "main-v1"
+        );
+        assert_eq!(
+            fs::read_to_string(apps.join("Helper.app/Contents/MacOS/bin")).unwrap(),
+            "help-v1"
+        );
     }
 }

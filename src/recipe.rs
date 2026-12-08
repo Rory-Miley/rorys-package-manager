@@ -33,6 +33,10 @@ pub struct Recipe {
     #[serde(default)]
     pub bundle_name: String,
     #[serde(default)]
+    pub suite_dir: Option<String>,
+    #[serde(default)]
+    pub extra_bundles: Vec<String>,
+    #[serde(default)]
     pub homepage: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
@@ -183,10 +187,83 @@ impl Recipe {
             .unwrap_or(false)
     }
 
-    /// Helper to get bundle path under /Applications.
+    pub fn is_suite(&self) -> bool {
+        self.suite_dir
+            .as_ref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn clean_bundle_name(&self) -> Option<String> {
+        let trimmed = self.bundle_name.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.ends_with(".app") {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("{}.app", trimmed))
+        }
+    }
+
+    /// Returns the primary install location under `/Applications`:
+    /// `/Applications/<suite_dir>` for suites, otherwise `/Applications/<bundle_name>`.
+    pub fn primary_install_path(&self) -> PathBuf {
+        if let Some(ref suite) = self.suite_dir {
+            let clean = suite.trim();
+            if !clean.is_empty() {
+                return PathBuf::from("/Applications").join(clean);
+            }
+        }
+        if let Some(bundle) = self.clean_bundle_name() {
+            return PathBuf::from("/Applications").join(bundle);
+        }
+        PathBuf::from("/Applications").join(&self.name)
+    }
+
+    /// Returns all target paths under `/Applications` managed by this recipe (deduplicated).
+    pub fn install_target_paths(&self) -> Vec<PathBuf> {
+        if self.is_tool() {
+            return Vec::new();
+        }
+        let mut paths = Vec::new();
+        let mut seen = Vec::<String>::new();
+
+        let mut push_unique = |name: &str| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let lower = trimmed.to_lowercase();
+            if !seen.contains(&lower) {
+                seen.push(lower);
+                paths.push(PathBuf::from("/Applications").join(trimmed));
+            }
+        };
+
+        if let Some(ref suite) = self.suite_dir {
+            push_unique(suite);
+        }
+        if let Some(bundle) = self.clean_bundle_name() {
+            push_unique(&bundle);
+        }
+        for extra in &self.extra_bundles {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                let clean = if trimmed.ends_with(".app") {
+                    trimmed.to_string()
+                } else {
+                    format!("{}.app", trimmed)
+                };
+                push_unique(&clean);
+            }
+        }
+        paths
+    }
+
+    /// Helper to get primary install path under /Applications.
     #[allow(dead_code)]
     pub fn app_path(&self) -> PathBuf {
-        PathBuf::from("/Applications").join(&self.bundle_name)
+        self.primary_install_path()
     }
 
     /// Determines the origin and download track of this recipe (rpm native vs homebrew cask/formula).
@@ -737,6 +814,71 @@ mod tests {
         assert_eq!(
             find_matching_recipes("emacs", &loaded, Some(PackageType::Tool)).len(),
             1
+        );
+    }
+
+    #[test]
+    fn test_parse_suite_and_multi_app_recipes() {
+        let suite_toml = r#"
+            name = "KiCad"
+            aliases = ["kicad"]
+            suite_dir = "KiCad"
+            origin = "homebrew"
+            track = "verified"
+            quarantine_strip = false
+
+            [source]
+            type = "homebrew_cask"
+            cask = "kicad"
+
+            [livecheck]
+            strategy = "homebrew_cask"
+            cask = "kicad"
+        "#;
+
+        let suite_rec: Recipe = toml::from_str(suite_toml).unwrap();
+        assert!(suite_rec.is_suite());
+        assert!(suite_rec.bundle_name.is_empty());
+        assert_eq!(suite_rec.clean_bundle_name(), None);
+        assert_eq!(
+            suite_rec.primary_install_path(),
+            PathBuf::from("/Applications/KiCad")
+        );
+        assert_eq!(
+            suite_rec.install_target_paths(),
+            vec![PathBuf::from("/Applications/KiCad")]
+        );
+        // Ensure TOML serialization works cleanly (no ValueAfterTable) and round-trips
+        let serialized = toml::to_string(&suite_rec).unwrap();
+        let reparsed: Recipe = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.suite_dir.as_deref(), Some("KiCad"));
+
+        let multi_toml = r#"
+            name = "MultiSuite"
+            bundle_name = "Main.app"
+            extra_bundles = ["Helper", "Helper.app", "Extra.app"]
+
+            [source]
+            type = "direct_url"
+            url_template = "https://example.com/multi.dmg"
+
+            [livecheck]
+            strategy = "raw_url"
+            url = "https://example.com/ver"
+        "#;
+        let multi_rec: Recipe = toml::from_str(multi_toml).unwrap();
+        assert!(!multi_rec.is_suite());
+        assert_eq!(
+            multi_rec.primary_install_path(),
+            PathBuf::from("/Applications/Main.app")
+        );
+        assert_eq!(
+            multi_rec.install_target_paths(),
+            vec![
+                PathBuf::from("/Applications/Main.app"),
+                PathBuf::from("/Applications/Helper.app"),
+                PathBuf::from("/Applications/Extra.app"),
+            ]
         );
     }
 }

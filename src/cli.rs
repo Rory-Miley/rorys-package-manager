@@ -8,6 +8,7 @@ use crate::config;
 use crate::formula;
 use crate::installer;
 use crate::local;
+use crate::migrate;
 use crate::network;
 use crate::paths;
 use crate::recipe::{self, PackageType};
@@ -37,6 +38,34 @@ fn parse_quarantine_flag(args: &[String]) -> bool {
             "--no-quarantine" | "-no-quarantine" | "--strip-quarantine" | "-strip-quarantine"
         )
     })
+}
+
+fn parse_migrate_scope(args: &[String]) -> migrate::MigrateScope {
+    let want_apps = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--apps" | "-apps" | "--app" | "-app" | "--casks" | "-casks" | "--cask" | "-cask"
+        )
+    });
+    let want_tools = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--tools"
+                | "-tools"
+                | "--tool"
+                | "-tool"
+                | "--formulae"
+                | "-formulae"
+                | "--formula"
+                | "-formula"
+        )
+    });
+    match (want_apps, want_tools) {
+        (true, true) => migrate::MigrateScope::Both,
+        (true, false) => migrate::MigrateScope::Apps,
+        (false, true) => migrate::MigrateScope::Tools,
+        (false, false) => migrate::MigrateScope::Prompt,
+    }
 }
 
 fn format_disambiguation_error(cmd_sub: &str, query: &str) -> String {
@@ -154,6 +183,64 @@ pub fn run(args: &[String]) -> i32 {
             cmd_cleanup(app.map(|s| s.as_str()), is_verbose)
         }
         "homebrew" => cmd_homebrew(args),
+        "migrate" => {
+            let is_verbose = args
+                .iter()
+                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_dry_run = args
+                .iter()
+                .any(|arg| arg == "--dry-run" || arg == "-dry-run");
+            let scope = parse_migrate_scope(args);
+            let force_quarantine_strip = parse_quarantine_flag(args);
+            let track_override = if args
+                .iter()
+                .any(|arg| arg == "--upstream" || arg == "-upstream")
+            {
+                Some(config::HomebrewTrack::Upstream)
+            } else if args.iter().any(|arg| {
+                arg == "--verified" || arg == "-verified" || arg == "--default" || arg == "-default"
+            }) {
+                Some(config::HomebrewTrack::Default)
+            } else {
+                None
+            };
+            let positional: Vec<&str> = args
+                .iter()
+                .skip(2)
+                .filter(|arg| !arg.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            let invalid_arg = match positional.as_slice() {
+                [] => None,
+                [src] if src.eq_ignore_ascii_case("homebrew") || src.eq_ignore_ascii_case("brew") => {
+                    None
+                }
+                [src] => Some(format!(
+                    "Unsupported migration source '{}'. Migration is interactive; run `{} migrate` or `{} migrate homebrew`.",
+                    src,
+                    paths::runner_cmd(),
+                    paths::runner_cmd()
+                )),
+                _ => Some(format!(
+                    "Unexpected arguments `{}`. Migration is interactive; run `{} migrate` or `{} migrate homebrew`.",
+                    positional.join(" "),
+                    paths::runner_cmd(),
+                    paths::runner_cmd()
+                )),
+            };
+            if let Some(err) = invalid_arg {
+                eprintln!("\x1b[31mError:\x1b[0m {}", err);
+                1
+            } else {
+                migrate::run_homebrew_migration(
+                    scope,
+                    is_verbose,
+                    is_dry_run,
+                    track_override,
+                    force_quarantine_strip,
+                )
+            }
+        }
         "list" | "-list" | "--list" => {
             let is_verbose = args
                 .iter()
@@ -217,6 +304,8 @@ fn print_help() {
   list [-v]              List installed packages and their versions (use -v or -verbose for details)
   homebrew [-default | -upstream | -request]
                          View or set default download verification track for Homebrew casks
+  migrate [homebrew] [--apps | --tools] [--dry-run] [-v] [--upstream | --verified]
+                         Interactively adopt Homebrew GUI apps and/or CLI tools into rpm
   help                   Show this message
 
 \x1b[1mAvailable Recipes:\x1b[0m
@@ -276,6 +365,10 @@ fn print_recipe_entry(
         } else {
             format!("{}/bin", paths::tool_prefix().display())
         }
+    } else if let Some(ref suite) = r.suite_dir {
+        format!("/Applications/{}/ [suite]", suite)
+    } else if !r.extra_bundles.is_empty() {
+        format!("{} (+ {})", r.bundle_name, r.extra_bundles.join(", "))
     } else {
         r.bundle_name.clone()
     };
@@ -438,7 +531,7 @@ fn cmd_upgrade(verbose: bool, clean: bool, force_quarantine_strip: bool) -> i32 
     }
 }
 
-fn prompt_user_for_track(app_name: &str) -> config::HomebrewTrack {
+pub(crate) fn prompt_user_for_track(app_name: &str) -> config::HomebrewTrack {
     println!("\nSelect verification track for '{}':", app_name);
     println!("  [1] Homebrew Verified (Recommended)");
     println!("      • Pre-verified SHA-256 checksum vetted by Homebrew CI");
@@ -459,7 +552,7 @@ fn prompt_user_for_track(app_name: &str) -> config::HomebrewTrack {
     config::HomebrewTrack::Default
 }
 
-fn generate_cask_recipe_toml(
+pub(crate) fn generate_cask_recipe_toml(
     info: &network::HomebrewCaskInfo,
     track: config::HomebrewTrack,
     quarantine_strip: bool,
@@ -487,13 +580,38 @@ fn generate_cask_recipe_toml(
         _ => String::new(),
     };
 
+    let mut artifact_lines = String::new();
+    if let Some(ref suite) = info.suite_dir {
+        if !suite.trim().is_empty() {
+            artifact_lines.push_str(&format!(
+                "suite_dir = \"{}\"\n",
+                suite.replace('"', "\\\"")
+            ));
+        }
+    }
+    if !info.bundle_name.trim().is_empty() {
+        artifact_lines.push_str(&format!(
+            "bundle_name = \"{}\"\n",
+            info.bundle_name.replace('"', "\\\"")
+        ));
+    }
+    if !info.extra_bundles.is_empty() {
+        let extras = info
+            .extra_bundles
+            .iter()
+            .map(|b| format!("\"{}\"", b.replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        artifact_lines.push_str(&format!("extra_bundles = [{}]\n", extras));
+    }
+
     match track {
         config::HomebrewTrack::Default | config::HomebrewTrack::Request => {
             format!(
-                "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"verified\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"homebrew_cask\"\ncask = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
+                "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"verified\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"homebrew_cask\"\ncask = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
                 info.name.replace('"', "\\\""),
                 info.token,
-                info.bundle_name,
+                artifact_lines,
                 homepage_line,
                 desc_line,
                 quarantine_strip,
@@ -509,10 +627,10 @@ fn generate_cask_recipe_toml(
                 let owner = &caps[1];
                 let repo = &caps[2];
                 format!(
-                    "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"github_release\"\nlocator = \"{}/{}\"\n\n[livecheck]\nstrategy = \"github_latest_release\"\n",
+                    "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"github_release\"\nlocator = \"{}/{}\"\n\n[livecheck]\nstrategy = \"github_latest_release\"\n",
                     info.name.replace('"', "\\\""),
                     info.token,
-                    info.bundle_name,
+                    artifact_lines,
                     homepage_line,
                     desc_line,
                     quarantine_strip,
@@ -522,10 +640,10 @@ fn generate_cask_recipe_toml(
                 )
             } else {
                 format!(
-                    "name = \"{}\"\naliases = [\"{}\"]\nbundle_name = \"{}\"\norigin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"direct_url\"\nurl_template = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
+                    "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"direct_url\"\nurl_template = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
                     info.name.replace('"', "\\\""),
                     info.token,
-                    info.bundle_name,
+                    artifact_lines,
                     homepage_line,
                     desc_line,
                     quarantine_strip,
@@ -561,27 +679,42 @@ fn finalize_cask_resolution(
         );
     }
 
-    let clean_bundle = if info.bundle_name.ends_with(".app") {
-        info.bundle_name.clone()
-    } else {
-        format!("{}.app", info.bundle_name)
-    };
-    let target = std::path::PathBuf::from(format!("/Applications/{}", clean_bundle));
-    if target.exists() && !cache::was_managed(&info.name) && !cache::was_managed(&clean_bundle) {
-        eprintln!(
-            "\x1b[31mError:\x1b[0m '{}' is already installed at /Applications/{} but is not managed by rpm.\n\
-             For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
-             To manage '{}' with rpm:\n  \
-             1. Uninstall or remove '/Applications/{}' (e.g. drag to Trash or run: rm -rf '/Applications/{}')\n  \
-             2. Reinstall via rpm: {} install {}",
-            info.name,
-            clean_bundle,
-            info.name,
-            clean_bundle,
-            clean_bundle,
-            paths::runner_cmd(),
-            info.token
-        );
+    let mut target_paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(ref suite) = info.suite_dir {
+        let trimmed = suite.trim();
+        if !trimmed.is_empty() {
+            target_paths.push(std::path::PathBuf::from(format!("/Applications/{}", trimmed)));
+        }
+    }
+    if !info.bundle_name.trim().is_empty() {
+        let clean_bundle = if info.bundle_name.ends_with(".app") {
+            info.bundle_name.clone()
+        } else {
+            format!("{}.app", info.bundle_name)
+        };
+        target_paths.push(std::path::PathBuf::from(format!(
+            "/Applications/{}",
+            clean_bundle
+        )));
+    }
+    for extra in &info.extra_bundles {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            let clean = if trimmed.ends_with(".app") {
+                trimmed.to_string()
+            } else {
+                format!("{}.app", trimmed)
+            };
+            target_paths.push(std::path::PathBuf::from(format!("/Applications/{}", clean)));
+        }
+    }
+    if let Err(err) = installer::check_unmanaged_app_targets(
+        &info.name,
+        &info.token,
+        &target_paths,
+        &[&info.bundle_name, info.suite_dir.as_deref().unwrap_or("")],
+    ) {
+        eprintln!("\x1b[31mError:\x1b[0m {}", err);
         return None;
     }
 
@@ -835,10 +968,19 @@ fn resolve_single_query(
 fn recipes_conflict_with_each_other(a: &recipe::Recipe, b: &recipe::Recipe) -> bool {
     let matches_recipe = |r: &recipe::Recipe, tok: &str| {
         r.name.eq_ignore_ascii_case(tok)
-            || r.bundle_name.eq_ignore_ascii_case(tok)
-            || r.bundle_name
-                .trim_end_matches(".app")
-                .eq_ignore_ascii_case(tok)
+            || (!r.bundle_name.is_empty()
+                && (r.bundle_name.eq_ignore_ascii_case(tok)
+                    || r.bundle_name
+                        .trim_end_matches(".app")
+                        .eq_ignore_ascii_case(tok)))
+            || r.suite_dir
+                .as_ref()
+                .map(|s| !s.is_empty() && s.eq_ignore_ascii_case(tok))
+                .unwrap_or(false)
+            || r.extra_bundles.iter().any(|b| {
+                b.eq_ignore_ascii_case(tok)
+                    || b.trim_end_matches(".app").eq_ignore_ascii_case(tok)
+            })
             || r.aliases.iter().any(|al| al.eq_ignore_ascii_case(tok))
     };
 
@@ -923,34 +1065,24 @@ fn cmd_install(
 
     // 1. Prepare App tasks
     for recipe in app_recipes {
-        let clean_bundle = if recipe.bundle_name.ends_with(".app") {
-            recipe.bundle_name.clone()
-        } else {
-            format!("{}.app", recipe.bundle_name)
-        };
-        let target = std::path::PathBuf::from(format!("/Applications/{}", clean_bundle));
+        let alias = recipe
+            .aliases
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or(&recipe.name);
+        let target_paths = recipe.install_target_paths();
         let is_managed = cache::was_managed(&recipe.name);
 
-        if target.exists() && !is_managed {
-            let alias = recipe
-                .aliases
-                .first()
-                .map(|s| s.as_str())
-                .unwrap_or(&recipe.name);
-            eprintln!(
-                "\x1b[31mError:\x1b[0m '{}' is already installed at /Applications/{} but is not managed by rpm.\n\
-                 For security and system integrity, rpm will not overwrite applications installed outside this package manager.\n\
-                 To manage '{}' with rpm:\n  \
-                 1. Uninstall or remove '/Applications/{}' (e.g. drag to Trash or run: rm -rf '/Applications/{}')\n  \
-                 2. Reinstall via rpm: {} install {}",
-                recipe.name,
-                clean_bundle,
-                recipe.name,
-                clean_bundle,
-                clean_bundle,
-                paths::runner_cmd(),
-                alias
-            );
+        if let Err(err) = installer::check_unmanaged_app_targets(
+            &recipe.name,
+            alias,
+            &target_paths,
+            &[
+                &recipe.bundle_name,
+                recipe.suite_dir.as_deref().unwrap_or(""),
+            ],
+        ) {
+            eprintln!("\x1b[31mError:\x1b[0m {}", err);
             return 1;
         }
 
@@ -995,6 +1127,8 @@ fn cmd_install(
             name: recipe.name.clone(),
             package_type: PackageType::App,
             bundle_name: recipe.bundle_name.clone(),
+            suite_dir: recipe.suite_dir.clone(),
+            extra_bundles: recipe.extra_bundles.clone(),
             local_version: None,
             remote_version,
             download_url,
@@ -1145,6 +1279,8 @@ fn cmd_install(
                 name: tool_rec.name.clone(),
                 package_type: PackageType::Tool,
                 bundle_name: String::new(),
+                suite_dir: None,
+                extra_bundles: Vec::new(),
                 local_version: None,
                 remote_version: node.pkg_version,
                 download_url: node.bottle_file.url,
@@ -1159,6 +1295,7 @@ fn cmd_install(
                 cellar: node.bottle_file.cellar,
                 is_requested: node.requested,
                 required_by: node.required_by,
+                patch_binary_prefixes: false,
             });
         }
 
@@ -1373,7 +1510,7 @@ fn cmd_update(verbose: bool) -> i32 {
                     && (remote_version.starts_with(&format!("{}-", local_version))
                         || remote_version.starts_with(&format!("{}_", local_version)))
                 {
-                    local::set_bundle_rpm_version(&recipe.bundle_name, &remote_version);
+                    local::set_path_rpm_version(&recipe.primary_install_path(), &remote_version);
                     remote_version.clone()
                 } else {
                     local_version.clone()
@@ -1511,7 +1648,15 @@ fn cmd_update(verbose: bool) -> i32 {
         let tool_prefix = paths::tool_prefix_abs();
         for app in previous.apps {
             let still_present = match app.package_type {
-                PackageType::App => local::get_local_version(&app.name).is_some(),
+                PackageType::App => {
+                    local::get_local_version(&app.name).is_some()
+                        || std::path::Path::new("/Applications")
+                            .join(&app.name)
+                            .exists()
+                        || recipe::find_recipe_by_type(&app.name, &recipes, PackageType::App)
+                            .and_then(local::get_recipe_local_version)
+                            .is_some()
+                }
                 PackageType::Tool => {
                     app.install_root
                         .as_ref()
@@ -1829,6 +1974,8 @@ formula = "emacs"
             homepage: None,
             version: "3.0.21".to_string(),
             bundle_name: "VLC.app".to_string(),
+            suite_dir: None,
+            extra_bundles: vec![],
             download_url: "https://example.com/vlc.dmg".to_string(),
             sha256: Some("abc".to_string()),
             conflicts: vec![],
@@ -1944,5 +2091,92 @@ cask = "vlc"
             format_tool_path_hint(false, opt_pfx, &sbin_files, "/opt/rpm/bin:/usr/bin").unwrap();
         assert!(sbin_hint.contains("/opt/rpm/sbin"));
         assert!(!sbin_hint.contains("/opt/rpm/bin "));
+    }
+
+    #[test]
+    fn test_generate_cask_recipe_toml_suite_and_multi_app() {
+        let suite_info = network::HomebrewCaskInfo {
+            token: "kicad".to_string(),
+            name: "KiCad".to_string(),
+            desc: Some("Electronics suite".to_string()),
+            homepage: Some("https://kicad.org/".to_string()),
+            version: "10.0.8".to_string(),
+            bundle_name: String::new(),
+            suite_dir: Some("KiCad".to_string()),
+            extra_bundles: vec![],
+            download_url: "https://github.com/KiCad/kicad-source-mirror/releases/download/10.0.8/kicad.dmg".to_string(),
+            sha256: Some("deadbeef".to_string()),
+            conflicts: vec![],
+            disabled: false,
+            disable_reason: None,
+        };
+
+        for track in [
+            config::HomebrewTrack::Default,
+            config::HomebrewTrack::Upstream,
+        ] {
+            let generated = generate_cask_recipe_toml(&suite_info, track, false);
+            assert!(generated.contains("suite_dir = \"KiCad\""));
+            assert!(!generated.contains("bundle_name ="));
+            let parsed: recipe::Recipe = toml::from_str(&generated).unwrap();
+            assert!(parsed.is_suite());
+            assert_eq!(parsed.suite_dir.as_deref(), Some("KiCad"));
+            assert!(parsed.bundle_name.is_empty());
+        }
+
+        let multi_info = network::HomebrewCaskInfo {
+            token: "multitool".to_string(),
+            name: "MultiTool".to_string(),
+            desc: None,
+            homepage: None,
+            version: "2.0.0".to_string(),
+            bundle_name: "Main.app".to_string(),
+            suite_dir: None,
+            extra_bundles: vec!["Helper.app".to_string(), "Aux.app".to_string()],
+            download_url: "https://example.com/multi.dmg".to_string(),
+            sha256: None,
+            conflicts: vec![],
+            disabled: false,
+            disable_reason: None,
+        };
+
+        let multi_toml =
+            generate_cask_recipe_toml(&multi_info, config::HomebrewTrack::Default, false);
+        let multi_parsed: recipe::Recipe = toml::from_str(&multi_toml).unwrap();
+        assert!(!multi_parsed.is_suite());
+        assert_eq!(multi_parsed.bundle_name, "Main.app");
+        assert_eq!(
+            multi_parsed.extra_bundles,
+            vec!["Helper.app", "Aux.app"]
+        );
+    }
+
+    #[test]
+    fn test_parse_migrate_scope_flags() {
+        let mk = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate"])),
+            migrate::MigrateScope::Prompt
+        );
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate", "--apps"])),
+            migrate::MigrateScope::Apps
+        );
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate", "--cask"])),
+            migrate::MigrateScope::Apps
+        );
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate", "--tools"])),
+            migrate::MigrateScope::Tools
+        );
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate", "--formulae"])),
+            migrate::MigrateScope::Tools
+        );
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate", "--apps", "--tools"])),
+            migrate::MigrateScope::Both
+        );
     }
 }

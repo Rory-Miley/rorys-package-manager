@@ -4,6 +4,7 @@ pub mod config;
 pub mod formula;
 mod installer;
 mod local;
+mod migrate;
 mod network;
 pub mod paths;
 pub mod progress;

@@ -35,6 +35,7 @@ pub struct RelocationContext {
     pub self_root_abs: PathBuf,
     pub dep_roots_abs: HashMap<String, PathBuf>,
     pub dep_opt_abs: HashMap<String, PathBuf>,
+    pub patch_binary_prefixes: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -575,6 +576,271 @@ pub fn relocate_macho_file(path: &Path, ctx: &RelocationContext) -> Result<bool,
     Ok(true)
 }
 
+const HOMEBREW_PREFIX_STR: &str = "/opt/homebrew";
+const LC_SEGMENT_64: u32 = 0x19;
+
+/// Returns `true` when `prefix` can replace `/opt/homebrew` (13 bytes) via exact-length slash padding
+/// without producing a leading `//` (i.e. absolute path with >= 2 components and length <= 13).
+pub fn can_patch_binary_prefix(prefix: &Path) -> bool {
+    let s = prefix.to_string_lossy();
+    s.starts_with('/')
+        && s.len() <= HOMEBREW_PREFIX_STR.len()
+        && s[1..].contains('/')
+}
+
+/// Inserts POSIX padding slashes at the last `'/'` after index 0 so `result.len() == old_bytes.len()`.
+pub fn build_slash_padded_replacement(old_bytes: &[u8], new_path: &str) -> Option<Vec<u8>> {
+    let new_bytes = new_path.as_bytes();
+    if !new_path.starts_with('/') || new_bytes.len() > old_bytes.len() {
+        return None;
+    }
+    let pad = old_bytes.len() - new_bytes.len();
+    if pad == 0 {
+        return Some(new_bytes.to_vec());
+    }
+    let slash_pos = new_path.rfind('/').filter(|&idx| idx > 0)?;
+    let mut out = Vec::with_capacity(old_bytes.len());
+    out.extend_from_slice(&new_bytes[..=slash_pos]);
+    out.extend(std::iter::repeat_n(b'/', pad));
+    out.extend_from_slice(&new_bytes[slash_pos + 1..]);
+    if out.len() == old_bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let s = bytes.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn read_u32_be(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn fixed_cstr_eq(bytes: &[u8], expected: &str) -> bool {
+    let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    trimmed == expected.as_bytes()
+}
+
+fn parse_thin_macho64_cstring_ranges(
+    bytes: &[u8],
+    slice_off: usize,
+    slice_len: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let Some(slice_end) = slice_off.checked_add(slice_len) else {
+        return;
+    };
+    if slice_end > bytes.len() || slice_len < 32 {
+        return;
+    }
+    // MH_MAGIC_64 in little-endian
+    if read_u32_le(bytes, slice_off) != Some(0xfeed_facf) {
+        return;
+    }
+    let Some(ncmds) = read_u32_le(bytes, slice_off + 16) else {
+        return;
+    };
+    let Some(sizeofcmds) = read_u32_le(bytes, slice_off + 20) else {
+        return;
+    };
+    let cmds_start = slice_off + 32;
+    let Some(cmds_end) = cmds_start.checked_add(sizeofcmds as usize) else {
+        return;
+    };
+    if cmds_end > slice_end {
+        return;
+    }
+
+    let mut cur = cmds_start;
+    for _ in 0..ncmds {
+        if cur + 8 > cmds_end {
+            break;
+        }
+        let Some(cmd) = read_u32_le(bytes, cur) else {
+            break;
+        };
+        let Some(cmdsize) = read_u32_le(bytes, cur + 4) else {
+            break;
+        };
+        if cmdsize < 8 || cur + (cmdsize as usize) > cmds_end {
+            break;
+        }
+        if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
+            let segname = &bytes[cur + 8..cur + 24];
+            if fixed_cstr_eq(segname, "__TEXT") {
+                let nsects = read_u32_le(bytes, cur + 64).unwrap_or(0) as usize;
+                let mut sec_off = cur + 72;
+                for _ in 0..nsects {
+                    if sec_off + 80 > cur + (cmdsize as usize) {
+                        break;
+                    }
+                    let sectname = &bytes[sec_off..sec_off + 16];
+                    let s_segname = &bytes[sec_off + 16..sec_off + 32];
+                    if fixed_cstr_eq(sectname, "__cstring") && fixed_cstr_eq(s_segname, "__TEXT") {
+                        let size = read_u64_le(bytes, sec_off + 40).unwrap_or(0) as usize;
+                        let offset = read_u32_le(bytes, sec_off + 48).unwrap_or(0) as usize;
+                        let abs_off = slice_off.saturating_add(offset);
+                        if size > 0 && abs_off.saturating_add(size) <= slice_end {
+                            out.push((abs_off, abs_off + size));
+                        }
+                    }
+                    sec_off += 80;
+                }
+            }
+        }
+        cur += cmdsize as usize;
+    }
+}
+
+/// Returns file-byte ranges `[start, end)` for `__TEXT,__cstring` sections in a Thin 64-bit or Fat Mach-O binary.
+pub fn find_macho_cstring_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let Some(magic_be) = read_u32_be(bytes, 0) else {
+        return ranges;
+    };
+    if magic_be == 0xcafe_babe {
+        let Some(nfat) = read_u32_be(bytes, 4) else {
+            return ranges;
+        };
+        if (1..=20).contains(&nfat) {
+            for i in 0..(nfat as usize) {
+                let arch_off = 8 + i * 20;
+                if arch_off + 20 > bytes.len() {
+                    break;
+                }
+                let slice_off = read_u32_be(bytes, arch_off + 8).unwrap_or(0) as usize;
+                let slice_size = read_u32_be(bytes, arch_off + 12).unwrap_or(0) as usize;
+                parse_thin_macho64_cstring_ranges(bytes, slice_off, slice_size, &mut ranges);
+            }
+        }
+    } else {
+        parse_thin_macho64_cstring_ranges(bytes, 0, bytes.len(), &mut ranges);
+    }
+    ranges
+}
+
+fn bucket_dir_for_root(root_abs: &Path, prefix_abs: &Path) -> PathBuf {
+    let deps_dir = prefix_abs.join("deps");
+    if root_abs.starts_with(&deps_dir) {
+        deps_dir
+    } else {
+        prefix_abs.join("pkg")
+    }
+}
+
+/// Replaces literal `/opt/homebrew/...` strings strictly inside Mach-O `__TEXT,__cstring` sections
+/// using exact-length POSIX slash-padding, then re-signs modified binaries ad-hoc with `codesign`.
+pub fn patch_macho_cstring_prefixes(path: &Path, ctx: &RelocationContext) -> Result<usize, String> {
+    if !can_patch_binary_prefix(&ctx.prefix_abs) {
+        return Ok(0);
+    }
+
+    let mut bytes = fs::read(path)
+        .map_err(|e| format!("Failed reading Mach-O {} for prefix patch: {}", path.display(), e))?;
+    let ranges = find_macho_cstring_ranges(&bytes);
+    if ranges.is_empty() {
+        return Ok(0);
+    }
+
+    let prefix_str = ctx.prefix_abs.to_string_lossy();
+    let mut rules: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut add_rule = |old_str: String, new_str: String| {
+        let old_b = old_str.into_bytes();
+        if rules.iter().any(|(existing, _)| existing == &old_b) {
+            return;
+        }
+        if let Some(new_b) = build_slash_padded_replacement(&old_b, &new_str) {
+            rules.push((old_b, new_b));
+        }
+    };
+
+    // 1. Specific Cellar/<dep> -> <prefix>/{deps,pkg}/<dep>
+    for (dep_lower, dep_root) in &ctx.dep_roots_abs {
+        let dep_name = dep_root
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or(dep_lower.as_str());
+        let bucket = bucket_dir_for_root(dep_root, &ctx.prefix_abs);
+        add_rule(
+            format!("{}/Cellar/{}", HOMEBREW_PREFIX_STR, dep_name),
+            format!("{}/{}", bucket.to_string_lossy(), dep_name),
+        );
+    }
+
+    // 2. Self Cellar/<self> -> <prefix>/{deps,pkg}/<self>
+    let self_bucket = bucket_dir_for_root(&ctx.self_root_abs, &ctx.prefix_abs);
+    add_rule(
+        format!("{}/Cellar/{}", HOMEBREW_PREFIX_STR, ctx.self_name),
+        format!("{}/{}", self_bucket.to_string_lossy(), ctx.self_name),
+    );
+
+    // 3. Generic Cellar root
+    add_rule(
+        format!("{}/Cellar", HOMEBREW_PREFIX_STR),
+        self_bucket.to_string_lossy().to_string(),
+    );
+
+    // 4. Fallback prefix
+    add_rule(HOMEBREW_PREFIX_STR.to_string(), prefix_str.to_string());
+
+    // Longest pattern first so specific Cellar/<name> rules match before generic /opt/homebrew
+    rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let mut replaced_count = 0usize;
+    for (start, end) in ranges {
+        let section = &mut bytes[start..end];
+        for (old_pat, new_pat) in &rules {
+            if old_pat.is_empty() || section.len() < old_pat.len() {
+                continue;
+            }
+            let mut pos = 0;
+            while pos + old_pat.len() <= section.len() {
+                if &section[pos..pos + old_pat.len()] == old_pat.as_slice() {
+                    section[pos..pos + new_pat.len()].copy_from_slice(new_pat);
+                    replaced_count += 1;
+                    pos += new_pat.len();
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+    }
+
+    if replaced_count == 0 {
+        return Ok(0);
+    }
+
+    let _guard = PermissionGuard::make_writable(path)?;
+    fs::write(path, &bytes)
+        .map_err(|e| format!("Failed writing prefix-patched Mach-O {}: {}", path.display(), e))?;
+
+    let cs_out = Command::new("codesign")
+        .args(["--force", "--sign", "-", path.to_str().unwrap_or_default()])
+        .output()
+        .map_err(|e| format!("Failed to run codesign on {}: {}", path.display(), e))?;
+    if !cs_out.status.success() {
+        return Err(format!(
+            "codesign failed after prefix patching {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&cs_out.stderr).trim()
+        ));
+    }
+
+    Ok(replaced_count)
+}
+
 fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -679,6 +945,9 @@ pub fn relocate_bottle_contents(
         }
         if is_macho_file(&file) {
             relocate_macho_file(&file, ctx)?;
+            if ctx.patch_binary_prefixes {
+                patch_macho_cstring_prefixes(&file, ctx)?;
+            }
             continue;
         }
 
@@ -1462,6 +1731,7 @@ pub fn build_relocation_context(
         self_root_abs: self_root_abs.to_path_buf(),
         dep_roots_abs,
         dep_opt_abs,
+        patch_binary_prefixes: false,
     }
 }
 
@@ -1475,6 +1745,29 @@ pub fn install_extracted_bottle_to_prefix(
     is_requested: bool,
     prefix: &Path,
     cache: &UpdateCache,
+) -> Result<InstalledToolRecord, String> {
+    install_extracted_bottle_to_prefix_with_opts(
+        bottle_root,
+        recipe,
+        pkg_version,
+        cellar,
+        is_requested,
+        prefix,
+        cache,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_extracted_bottle_to_prefix_with_opts(
+    bottle_root: &Path,
+    recipe: &Recipe,
+    pkg_version: &str,
+    cellar: &str,
+    is_requested: bool,
+    prefix: &Path,
+    cache: &UpdateCache,
+    patch_binary_prefixes: bool,
 ) -> Result<InstalledToolRecord, String> {
     let is_keg_only = recipe.is_keg_only();
     let kind = classify_bottle_root(bottle_root, is_requested, is_keg_only);
@@ -1503,6 +1796,7 @@ pub fn install_extracted_bottle_to_prefix(
 
     // Relocate Mach-O binaries & text placeholders before moving files into place
     let mut ctx = build_relocation_context(prefix, &recipe.name, pkg_version, &install_root_abs, cache);
+    ctx.patch_binary_prefixes = patch_binary_prefixes;
     if let Some(ref meta) = recipe.homebrew_formula {
         for dep in &meta.dependencies.runtime {
             let lower = dep.to_lowercase();
@@ -1898,6 +2192,7 @@ pub fn cleanup_orphaned_dependencies_in_prefix(
 
 /// High-level helper used by `installer.rs`: extracts a downloaded bottle tarball in staging,
 /// installs it into `tool_prefix_abs()`, and updates `cache.toml`.
+#[allow(clippy::too_many_arguments)]
 pub fn install_tool_archive_to_system(
     archive_path: &Path,
     recipe: &Recipe,
@@ -1907,6 +2202,7 @@ pub fn install_tool_archive_to_system(
     sha256: String,
     is_requested: bool,
     required_by: &[String],
+    patch_binary_prefixes: bool,
 ) -> Result<(), String> {
     let extract_root = paths::staging_dir().join(format!(
         "extract-tool-{}-{}",
@@ -1927,7 +2223,7 @@ pub fn install_tool_archive_to_system(
                 .unwrap_or(false);
 
         let prefix = paths::tool_prefix_abs();
-        let record = install_extracted_bottle_to_prefix(
+        let record = install_extracted_bottle_to_prefix_with_opts(
             &bottle_root,
             recipe,
             pkg_version,
@@ -1935,6 +2231,7 @@ pub fn install_tool_archive_to_system(
             effective_requested,
             &prefix,
             &cache,
+            patch_binary_prefixes,
         )?;
 
         if let Some(ref prev_entry) = prev {
@@ -2083,6 +2380,7 @@ Load command 5
             self_root_abs: PathBuf::from("/opt/rpm/pkg/jq/1.7.1"),
             dep_roots_abs: dep_roots,
             dep_opt_abs: dep_opt,
+            patch_binary_prefixes: false,
         };
 
         assert_eq!(
@@ -2203,6 +2501,7 @@ Load command 5
             self_root_abs: prefix.join("deps/libdemo/1.0"),
             dep_roots_abs: HashMap::new(),
             dep_opt_abs: HashMap::new(),
+            patch_binary_prefixes: false,
         };
         assert!(relocate_macho_file(&dylib_path, &ctx_dep).unwrap());
 
@@ -2213,6 +2512,7 @@ Load command 5
             self_root_abs: prefix.join("pkg/democli/1.0"),
             dep_roots_abs: dep_roots,
             dep_opt_abs: HashMap::new(),
+            patch_binary_prefixes: false,
         };
         assert!(relocate_macho_file(&bin_path, &ctx_bin).unwrap());
 
@@ -2288,6 +2588,7 @@ Load command 5
             self_root_abs: PathBuf::from("/opt/rpm/deps/oniguruma/6.9.9"),
             dep_roots_abs: HashMap::new(),
             dep_opt_abs: HashMap::new(),
+            patch_binary_prefixes: false,
         };
         relocate_bottle_contents(&lib_bottle, ":any", &ctx).unwrap();
         let script = fs::read_to_string(lib_bottle.join("bin/onig-config")).unwrap();
@@ -2802,5 +3103,120 @@ Load command 5
             fs::read_to_string(prefix.join("etc/custom.conf")).unwrap(),
             "user_edited"
         );
+    }
+
+    #[test]
+    fn test_build_slash_padded_replacement_and_prefix_length_guard() {
+        assert!(can_patch_binary_prefix(Path::new("/opt/rpm")));
+        assert!(can_patch_binary_prefix(Path::new("/opt/homebrew")));
+        assert!(!can_patch_binary_prefix(Path::new("/rpm"))); // only 1 slash -> would create //rpm
+        assert!(!can_patch_binary_prefix(Path::new(
+            "/Users/someone/local"
+        ))); // longer than 13 bytes
+
+        let patched_prefix = build_slash_padded_replacement(b"/opt/homebrew", "/opt/rpm").unwrap();
+        assert_eq!(patched_prefix.len(), b"/opt/homebrew".len());
+        assert_eq!(&patched_prefix, b"/opt//////rpm");
+
+        let patched_cellar =
+            build_slash_padded_replacement(b"/opt/homebrew/Cellar/openssl@4", "/opt/rpm/deps/openssl@4")
+                .unwrap();
+        assert_eq!(patched_cellar.len(), b"/opt/homebrew/Cellar/openssl@4".len());
+        assert_eq!(&patched_cellar, b"/opt/rpm/deps////////openssl@4");
+
+        // Same length returns unchanged without extra slashes
+        assert_eq!(
+            build_slash_padded_replacement(b"/opt/homebrew", "/opt/homebrew").unwrap(),
+            b"/opt/homebrew"
+        );
+        // Longer target returns None
+        assert!(
+            build_slash_padded_replacement(b"/opt/homebrew", "/opt/very-long-prefix").is_none()
+        );
+    }
+
+    #[test]
+    fn test_real_macho_cstring_prefix_patching_codesign_and_execution() {
+        let short_prefix = PathBuf::from(format!("/tmp/r{}", std::process::id() % 10000));
+        assert!(
+            can_patch_binary_prefix(&short_prefix),
+            "test prefix {} must be <= 13 chars",
+            short_prefix.display()
+        );
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupDir(short_prefix.clone());
+        let _ = fs::remove_dir_all(&short_prefix);
+
+        let src_dir = short_prefix.join("src");
+        let self_root = short_prefix.join("pkg/demo/1.0");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(self_root.join("share")).unwrap();
+        fs::create_dir_all(short_prefix.join("etc/demo")).unwrap();
+        fs::write(short_prefix.join("etc/demo/config.txt"), "patched-etc").unwrap();
+        fs::write(self_root.join("share/data.txt"), "patched-cellar").unwrap();
+
+        let c_file = src_dir.join("probe.c");
+        let bin_file = src_dir.join("probe");
+        let c_src = r#"
+#include <stdio.h>
+static const char *CONF_PATH = "/opt/homebrew/etc/demo/config.txt";
+static const char *COLON_LIST = "/opt/homebrew/etc/xdg:/etc/xdg";
+static const char *CELLAR_DATA = "/opt/homebrew/Cellar/demo/1.0/share/data.txt";
+int main(void) {
+    char buf1[64] = {0};
+    char buf2[64] = {0};
+    FILE *f1 = fopen(CONF_PATH, "r");
+    if (f1) { fgets(buf1, sizeof(buf1), f1); fclose(f1); }
+    FILE *f2 = fopen(CELLAR_DATA, "r");
+    if (f2) { fgets(buf2, sizeof(buf2), f2); fclose(f2); }
+    printf("%s|%s|%s\n", buf1, COLON_LIST, buf2);
+    return 0;
+}
+"#;
+        fs::write(&c_file, c_src).unwrap();
+        let cc = Command::new("cc")
+            .args([c_file.to_str().unwrap(), "-o", bin_file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            cc.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+
+        let mut ctx =
+            build_relocation_context(&short_prefix, "demo", "1.0", &self_root, &UpdateCache::new(vec![]));
+        ctx.patch_binary_prefixes = true;
+
+        let count = patch_macho_cstring_prefixes(&bin_file, &ctx).unwrap();
+        assert!(count >= 3, "expected >= 3 cstring patches, got {}", count);
+
+        // Verify codesign accepts the patched executable and reads the short-prefix files
+        let run = Command::new(&bin_file).output().unwrap();
+        assert!(
+            run.status.success(),
+            "patched Mach-O failed to execute (stderr: {})",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(stdout.starts_with("patched-etc|"), "stdout was: {}", stdout);
+        assert!(stdout.contains(":/etc/xdg|"), "colon suffix lost: {}", stdout);
+        assert!(stdout.ends_with("patched-cellar\n"), "stdout was: {}", stdout);
+
+        // No literal /opt/homebrew should remain in __TEXT,__cstring
+        let raw_patched = fs::read(&bin_file).unwrap();
+        for (s, e) in find_macho_cstring_ranges(&raw_patched) {
+            let sec = String::from_utf8_lossy(&raw_patched[s..e]);
+            assert!(
+                !sec.contains("/opt/homebrew"),
+                "unpatched /opt/homebrew found in __cstring: {}",
+                sec
+            );
+        }
     }
 }

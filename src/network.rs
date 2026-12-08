@@ -684,11 +684,25 @@ pub struct HomebrewCaskInfo {
     pub homepage: Option<String>,
     pub version: String,
     pub bundle_name: String,
+    pub suite_dir: Option<String>,
+    pub extra_bundles: Vec<String>,
     pub download_url: String,
     pub sha256: Option<String>,
     pub conflicts: Vec<String>,
     pub disabled: bool,
     pub disable_reason: Option<String>,
+}
+
+fn clean_artifact_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_apps = trimmed.strip_prefix("/Applications/").unwrap_or(trimmed);
+    let clean_slashes = without_apps.trim_matches('/');
+    let segment = clean_slashes.rsplit('/').next().unwrap_or("").trim();
+    if segment.is_empty() || segment == "." || segment == ".." {
+        String::new()
+    } else {
+        segment.to_string()
+    }
 }
 
 pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo, String> {
@@ -732,29 +746,72 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    // Extract bundle_name from artifacts
-    let mut bundle_name = String::new();
+    // Extract suite_dir and all app bundles from artifacts
+    let mut suite_dir: Option<String> = None;
+    let mut app_bundles: Vec<String> = Vec::new();
+    let mut push_unique_app = |raw: &str| {
+        let cleaned = clean_artifact_name(raw);
+        if cleaned.is_empty() {
+            return;
+        }
+        if !app_bundles
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
+        {
+            app_bundles.push(cleaned);
+        }
+    };
+
     if let Some(artifacts) = val.get("artifacts").and_then(|v| v.as_array()) {
         for art in artifacts {
-            if let Some(app_val) = art.get("app").and_then(|v| v.as_array()) {
-                if let Some(first) = app_val.first().and_then(|v| v.as_str()) {
-                    let target = app_val
-                        .get(1)
+            if let Some(suite_val) = art.get("suite") {
+                let raw_suite = if let Some(arr) = suite_val.as_array() {
+                    arr.get(1)
                         .and_then(|v| v.get("target"))
-                        .and_then(|v| v.as_str());
-                    bundle_name = target.unwrap_or(first).to_string();
-                    break;
+                        .and_then(|v| v.as_str())
+                        .or_else(|| arr.first().and_then(|v| v.as_str()))
+                } else {
+                    suite_val.as_str()
+                };
+                if let Some(raw) = raw_suite {
+                    let cleaned = clean_artifact_name(raw);
+                    if !cleaned.is_empty() && suite_dir.is_none() {
+                        suite_dir = Some(cleaned);
+                    }
+                }
+            }
+
+            if let Some(app_val) = art.get("app").and_then(|v| v.as_array()) {
+                if let Some(target) = app_val
+                    .get(1)
+                    .and_then(|v| v.get("target"))
+                    .and_then(|v| v.as_str())
+                {
+                    push_unique_app(target);
+                } else {
+                    for item in app_val {
+                        if let Some(s) = item.as_str() {
+                            push_unique_app(s);
+                        }
+                    }
                 }
             }
         }
     }
-    if bundle_name.is_empty() {
-        bundle_name = if name.ends_with(".app") {
+
+    let (bundle_name, extra_bundles) = if !app_bundles.is_empty() {
+        let primary = app_bundles.remove(0);
+        (primary, app_bundles)
+    } else if suite_dir.is_some() {
+        (String::new(), Vec::new())
+    } else {
+        let fallback = if name.ends_with(".app") {
             name.clone()
         } else {
             format!("{}.app", name)
         };
-    }
+        (fallback, Vec::new())
+    };
 
     let arch = detect_mac_architecture();
     let default_url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -810,6 +867,8 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
         homepage,
         version,
         bundle_name,
+        suite_dir,
+        extra_bundles,
         download_url,
         sha256,
         conflicts,
@@ -992,8 +1051,60 @@ mod tests {
         assert_eq!(info.token, "vlc");
         assert_eq!(info.name, "VLC media player");
         assert_eq!(info.bundle_name, "VLC.app");
+        assert_eq!(info.suite_dir, None);
+        assert!(info.extra_bundles.is_empty());
         assert_eq!(info.version, "3.0.24");
         assert_eq!(info.conflicts, vec!["vlc@nightly"]);
+    }
+
+    #[test]
+    fn test_parse_cask_json_suite() {
+        let json_str = r#"{
+            "token": "kicad",
+            "name": ["KiCad"],
+            "desc": "Electronics design automation suite",
+            "homepage": "https://kicad.org/",
+            "url": "https://downloads.kicad.org/kicad/macos/explore/10.0/kicad-unified-universal-10.0.8.dmg",
+            "version": "10.0.8",
+            "sha256": "deadbeef",
+            "artifacts": [
+                {"suite": ["KiCad", {"target": "KiCad"}]},
+                {"artifact": ["demos", {"target": "/Library/Application Support/kicad/demos"}]}
+            ]
+        }"#;
+
+        let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        let info = parse_cask_json_value(&val).unwrap();
+        assert_eq!(info.token, "kicad");
+        assert_eq!(info.suite_dir.as_deref(), Some("KiCad"));
+        assert!(info.bundle_name.is_empty());
+        assert!(info.extra_bundles.is_empty());
+    }
+
+    #[test]
+    fn test_parse_cask_json_multi_app() {
+        let json_str = r#"{
+            "token": "multi-tool",
+            "name": ["MultiTool"],
+            "url": "https://example.com/multi.dmg",
+            "version": "2.1.0",
+            "sha256": "no_check",
+            "artifacts": [
+                {"app": ["MainApp.app"]},
+                {"app": ["RawHelper.app", {"target": "/Applications/RenamedHelper.app"}]},
+                {"app": ["First.app", "Second.app"]}
+            ]
+        }"#;
+
+        let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        let info = parse_cask_json_value(&val).unwrap();
+        assert_eq!(info.suite_dir, None);
+        assert_eq!(info.bundle_name, "MainApp.app");
+        assert_eq!(
+            info.extra_bundles,
+            vec!["RenamedHelper.app", "First.app", "Second.app"]
+        );
+        assert_eq!(info.sha256, None);
     }
 }
 
