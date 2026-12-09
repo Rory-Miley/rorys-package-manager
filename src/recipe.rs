@@ -23,6 +23,14 @@ impl std::fmt::Display for PackageType {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaskBinary {
+    /// Path relative to `/Applications` (e.g. `Visual Studio Code.app/Contents/Resources/app/bin/code`).
+    pub source: String,
+    /// Exposed CLI command name under `<tool_prefix>/bin/<target>` (e.g. `code`).
+    pub target: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recipe {
     pub name: String,
@@ -36,6 +44,8 @@ pub struct Recipe {
     pub suite_dir: Option<String>,
     #[serde(default)]
     pub extra_bundles: Vec<String>,
+    #[serde(default)]
+    pub cli_binaries: Vec<CaskBinary>,
     #[serde(default)]
     pub homepage: Option<String>,
     #[serde(default)]
@@ -880,6 +890,49 @@ mod tests {
                 PathBuf::from("/Applications/Extra.app"),
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_cask_cli_binaries_recipe() {
+        let with_bins = r#"
+            name = "Visual Studio Code"
+            bundle_name = "Visual Studio Code.app"
+
+            [source]
+            type = "homebrew_cask"
+            cask = "visual-studio-code"
+
+            [livecheck]
+            strategy = "homebrew_cask"
+            cask = "visual-studio-code"
+
+            [[cli_binaries]]
+            source = "Visual Studio Code.app/Contents/Resources/app/bin/code"
+            target = "code"
+        "#;
+        let rec: Recipe = toml::from_str(with_bins).unwrap();
+        assert_eq!(
+            rec.cli_binaries,
+            vec![CaskBinary {
+                source: "Visual Studio Code.app/Contents/Resources/app/bin/code".to_string(),
+                target: "code".to_string(),
+            }]
+        );
+
+        let without_bins = r#"
+            name = "PlainApp"
+            bundle_name = "PlainApp.app"
+
+            [source]
+            type = "direct_url"
+            url_template = "https://example.com/app.dmg"
+
+            [livecheck]
+            strategy = "raw_url"
+            url = "https://example.com/ver"
+        "#;
+        let plain: Recipe = toml::from_str(without_bins).unwrap();
+        assert!(plain.cli_binaries.is_empty());
     }
 }
 

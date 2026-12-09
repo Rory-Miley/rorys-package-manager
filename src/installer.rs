@@ -3,11 +3,11 @@ use crate::formula;
 use crate::local;
 use crate::network;
 use crate::progress::{InstallProgress, TreeTranscript, TREE_LAST_INDENT, TREE_TRUNK_INDENT};
-use crate::recipe::{self, PackageType, Recipe, SourceConfig};
+use crate::recipe::{self, CaskBinary, PackageType, Recipe, SourceConfig};
 use crate::tool_installer;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -556,12 +556,45 @@ pub fn execute_batch_pipeline(
                 )
                 .map(|()| {
                     local::set_path_rpm_version(&task.primary_target_path(), &task.remote_version);
+                    let current_cache =
+                        cache::load_cache_or_empty().unwrap_or_else(|_| UpdateCache::new(vec![]));
+                    let prev_files = current_cache
+                        .find_by_type(&task.name, PackageType::App)
+                        .map(|a| a.installed_files.clone())
+                        .unwrap_or_default();
+                    let cli_binaries = task
+                        .recipe
+                        .as_ref()
+                        .map(|r| r.cli_binaries.as_slice())
+                        .unwrap_or(&[]);
+                    let sync_outcome = sync_app_cli_binaries_in_dirs(
+                        &task.name,
+                        cli_binaries,
+                        &prev_files,
+                        Path::new("/Applications"),
+                        &paths::tool_prefix_abs(),
+                        &current_cache,
+                    );
+                    for w in &sync_outcome.warnings {
+                        transcript.println(format!(
+                            "{}\x1b[33mwarning:\x1b[0m {}",
+                            bar_indent, w
+                        ));
+                    }
+                    if verbose && !sync_outcome.linked.is_empty() {
+                        transcript.println(format!(
+                            "{}\x1b[90m↳ Linked CLI: {}\x1b[0m",
+                            bar_indent,
+                            sync_outcome.linked.join(", ")
+                        ));
+                    }
                     if let Err(e) = mark_managed(
                         &task.name,
                         &task.remote_version,
                         &task.remote_version,
                         &task.download_url,
                         Some(sha256_hash.clone()),
+                        Some(sync_outcome.installed_files),
                     ) {
                         transcript.println(format!(
                             "{}\x1b[33mwarning:\x1b[0m installed but failed to update cache: {}",
@@ -843,6 +876,7 @@ pub fn install_app(name: &str, remote_version: &str, download_url: &str) -> Resu
         remote_version,
         download_url,
         Some(calculated_hash),
+        None,
     )?;
 
     println!("  \x1b[32m✓\x1b[0m {} installed successfully.", name);
@@ -852,7 +886,10 @@ pub fn install_app(name: &str, remote_version: &str, download_url: &str) -> Resu
 /// Remove a managed app from `/Applications` and clear its managed flag in the cache.
 pub fn uninstall_app(name: &str) -> Result<(), String> {
     let mut cache = cache::load_cache_or_empty()?;
-    let entry = cache.find(name).cloned();
+    let entry = cache
+        .find_by_type(name, PackageType::App)
+        .or_else(|| cache.find(name))
+        .cloned();
 
     match &entry {
         Some(app) if app.managed => {}
@@ -874,6 +911,11 @@ pub fn uninstall_app(name: &str) -> Result<(), String> {
             ));
         }
     }
+
+    let tracked_files = entry
+        .as_ref()
+        .map(|a| a.installed_files.clone())
+        .unwrap_or_default();
 
     let recipes = recipe::load_recipes().unwrap_or_default();
     let canonical = entry.as_ref().map(|a| a.name.as_str()).unwrap_or(name);
@@ -983,10 +1025,28 @@ pub fn uninstall_app(name: &str) -> Result<(), String> {
         }
     }
 
-    if let Some(app) = cache.find_mut(canonical) {
+    let removed_cli =
+        remove_app_installed_files_in_prefix(&tracked_files, &paths::tool_prefix_abs());
+    if !removed_cli.is_empty() {
+        println!(
+            "  \x1b[90m↳ Removed CLI link(s): {}\x1b[0m",
+            removed_cli.join(", ")
+        );
+    }
+
+    let app_opt = if cache
+        .find_by_type_mut(canonical, PackageType::App)
+        .is_some()
+    {
+        cache.find_by_type_mut(canonical, PackageType::App)
+    } else {
+        cache.find_mut(canonical)
+    };
+    if let Some(app) = app_opt {
         app.managed = false;
         app.local_version = "Not Installed".to_string();
         app.update_available = !app.download_url.is_empty() && !app.remote_version.is_empty();
+        app.installed_files.clear();
     }
     cache.touch();
     cache::save_cache(&cache)?;
@@ -2336,6 +2396,175 @@ fn install_staged_targets_atomic_in_dir(
     Ok(())
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct CliBinarySyncOutcome {
+    pub installed_files: Vec<String>,
+    pub linked: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+fn is_single_normal_component(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Synchronizes CLI binary symlinks in `<rpm_prefix>/bin/` for an installed/upgraded GUI app
+/// and reconciles previously tracked `installed_files`.
+pub fn sync_app_cli_binaries_in_dirs(
+    app_name: &str,
+    cli_binaries: &[CaskBinary],
+    prev_installed_files: &[String],
+    apps_dir: &Path,
+    rpm_prefix: &Path,
+    cache: &UpdateCache,
+) -> CliBinarySyncOutcome {
+    let mut outcome = CliBinarySyncOutcome::default();
+
+    // Phase A: Link declared `cli_binaries`
+    for bin in cli_binaries {
+        if !is_safe_rel_path(&bin.source) || !is_single_normal_component(&bin.target) {
+            outcome.warnings.push(format!(
+                "Skipping unsafe CLI binary mapping '{}' -> '{}'",
+                bin.source, bin.target
+            ));
+            continue;
+        }
+
+        let src = apps_dir.join(&bin.source);
+        if !src.exists() {
+            outcome.warnings.push(format!(
+                "CLI binary source '{}' not found; skipping link '{}'",
+                src.display(),
+                bin.target
+            ));
+            continue;
+        }
+
+        let rel = format!("bin/{}", bin.target);
+        let dest = rpm_prefix.join(&rel);
+
+        if let Some(owner) = cache.file_owner(&rel) {
+            if !owner.name.eq_ignore_ascii_case(app_name) {
+                outcome.warnings.push(format!(
+                    "CLI link '{}' is already owned by rpm-managed package '{}'; skipping",
+                    dest.display(),
+                    owner.name
+                ));
+                continue;
+            }
+        } else if fs::symlink_metadata(&dest).is_ok()
+            && !prev_installed_files.iter().any(|p| p == &rel)
+        {
+            outcome.warnings.push(format!(
+                "Refusing to overwrite unmanaged file '{}'; skipping CLI link for '{}'",
+                dest.display(),
+                app_name
+            ));
+            continue;
+        }
+
+        let bin_dir = rpm_prefix.join("bin");
+        if let Err(e) = fs::create_dir_all(&bin_dir) {
+            outcome.warnings.push(format!(
+                "Failed to create {}: {}",
+                bin_dir.display(),
+                e
+            ));
+            continue;
+        }
+
+        if fs::symlink_metadata(&dest).is_ok() {
+            if let Err(e) = fs::remove_file(&dest) {
+                outcome.warnings.push(format!(
+                    "Failed to replace existing CLI link {}: {}",
+                    dest.display(),
+                    e
+                ));
+                continue;
+            }
+        }
+
+        if let Err(e) = std::os::unix::fs::symlink(&src, &dest) {
+            outcome.warnings.push(format!(
+                "Failed to link {} -> {}: {}",
+                dest.display(),
+                src.display(),
+                e
+            ));
+            continue;
+        }
+
+        if !outcome.installed_files.iter().any(|f| f == &rel) {
+            outcome.installed_files.push(rel);
+        }
+        outcome.linked.push(bin.target.clone());
+    }
+
+    // Phase B: Reconcile previously tracked files not re-linked above
+    for old_rel in prev_installed_files {
+        if outcome.installed_files.iter().any(|f| f == old_rel) || !is_safe_rel_path(old_rel) {
+            continue;
+        }
+
+        let dest = rpm_prefix.join(old_rel);
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                // Preserve migrated Caskroom wrapper scripts / standalone binaries
+                outcome.installed_files.push(old_rel.clone());
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if dest.exists() && cli_binaries.is_empty() {
+                    // Preserve alive symlink for migrated app whose recipe lacks explicit `cli_binaries`
+                    outcome.installed_files.push(old_rel.clone());
+                } else {
+                    let _ = fs::remove_file(&dest);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    outcome
+}
+
+/// Safely removes tracked `installed_files` (regular files or symlinks, including dangling symlinks)
+/// under `rpm_prefix`, returning the relative paths that were removed.
+pub fn remove_app_installed_files_in_prefix(
+    installed_files: &[String],
+    rpm_prefix: &Path,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for rel in installed_files {
+        if !is_safe_rel_path(rel) {
+            continue;
+        }
+        let full = rpm_prefix.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if (meta.file_type().is_symlink() || meta.is_file()) && fs::remove_file(&full).is_ok() {
+                removed.push(rel.clone());
+            }
+        }
+    }
+    removed
+}
+
 /// Record that rpm owns this app install in `local/cache.toml`.
 fn mark_managed(
     name: &str,
@@ -2343,9 +2572,16 @@ fn mark_managed(
     remote_version: &str,
     download_url: &str,
     sha256: Option<String>,
+    installed_files: Option<Vec<String>>,
 ) -> Result<(), String> {
     let mut cache = cache::load_cache_or_empty()?;
     let previous = cache.find_by_type(name, PackageType::App).cloned();
+    let final_installed_files = installed_files.unwrap_or_else(|| {
+        previous
+            .as_ref()
+            .map(|a| a.installed_files.clone())
+            .unwrap_or_default()
+    });
 
     cache.upsert_by_type(CachedApp {
         name: previous
@@ -2359,6 +2595,7 @@ fn mark_managed(
         update_available: false,
         managed: true,
         sha256,
+        installed_files: final_installed_files,
         ..Default::default()
     });
     cache::save_cache(&cache)
@@ -2377,6 +2614,7 @@ mod tests {
             bundle_name: bundle.to_string(),
             suite_dir: None,
             extra_bundles: Vec::new(),
+            cli_binaries: Vec::new(),
             homepage: None,
             description: None,
             license: None,
@@ -2738,5 +2976,119 @@ mod tests {
             fs::read_to_string(apps.join("Helper.app/Contents/MacOS/bin")).unwrap(),
             "help-v1"
         );
+    }
+
+    #[test]
+    fn test_sync_app_cli_binaries_links_preserves_wrapper_prunes_stale_and_respects_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("Applications");
+        let rpm_prefix = tmp.path().join("rpm");
+        fs::create_dir_all(apps.join("Demo.app/Contents/MacOS")).unwrap();
+        fs::create_dir_all(rpm_prefix.join("bin")).unwrap();
+
+        let cli_src = apps.join("Demo.app/Contents/MacOS/demo-cli");
+        fs::write(&cli_src, b"#!/bin/sh\necho ok\n").unwrap();
+
+        // Pre-existing migrated wrapper script (regular file)
+        let wrapper_path = rpm_prefix.join("bin/demo-wrapper");
+        fs::write(&wrapper_path, b"#!/bin/sh\necho wrapper\n").unwrap();
+
+        // Pre-existing stale symlink that is no longer in cli_binaries
+        let stale_link = rpm_prefix.join("bin/old-demo");
+        std::os::unix::fs::symlink(apps.join("Demo.app/Contents/MacOS/old"), &stale_link).unwrap();
+
+        // Unmanaged file collision in rpm_prefix/bin
+        let unmanaged = rpm_prefix.join("bin/unmanaged-cli");
+        fs::write(&unmanaged, b"keep-me").unwrap();
+
+        // File owned by another rpm-managed package
+        let owned_other = rpm_prefix.join("bin/other-cli");
+        fs::write(&owned_other, b"owned-by-other").unwrap();
+        let cache = UpdateCache::new(vec![CachedApp {
+            name: "OtherPkg".to_string(),
+            package_type: PackageType::Tool,
+            managed: true,
+            installed_files: vec!["bin/other-cli".to_string()],
+            ..Default::default()
+        }]);
+
+        let bins = vec![
+            CaskBinary {
+                source: "Demo.app/Contents/MacOS/demo-cli".to_string(),
+                target: "demo".to_string(),
+            },
+            CaskBinary {
+                source: "Demo.app/Contents/MacOS/demo-cli".to_string(),
+                target: "unmanaged-cli".to_string(),
+            },
+            CaskBinary {
+                source: "Demo.app/Contents/MacOS/demo-cli".to_string(),
+                target: "other-cli".to_string(),
+            },
+        ];
+
+        let prev_files = vec![
+            "bin/demo-wrapper".to_string(),
+            "bin/old-demo".to_string(),
+        ];
+
+        let outcome = sync_app_cli_binaries_in_dirs(
+            "Demo",
+            &bins,
+            &prev_files,
+            &apps,
+            &rpm_prefix,
+            &cache,
+        );
+
+        assert_eq!(outcome.linked, vec!["demo"]);
+        assert_eq!(
+            outcome.installed_files,
+            vec!["bin/demo", "bin/demo-wrapper"]
+        );
+        assert_eq!(outcome.warnings.len(), 2);
+
+        // New symlink created and points to cli_src
+        assert_eq!(
+            fs::read_link(rpm_prefix.join("bin/demo")).unwrap(),
+            cli_src
+        );
+        // Migrated regular wrapper script preserved
+        assert!(wrapper_path.is_file());
+        // Stale symlink pruned
+        assert!(fs::symlink_metadata(&stale_link).is_err());
+        // Unmanaged & other-owned files untouched
+        assert_eq!(fs::read_to_string(&unmanaged).unwrap(), "keep-me");
+        assert_eq!(fs::read_to_string(&owned_other).unwrap(), "owned-by-other");
+    }
+
+    #[test]
+    fn test_remove_app_installed_files_handles_files_dangling_symlinks_and_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rpm_prefix = tmp.path().join("rpm");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir_all(rpm_prefix.join("bin")).unwrap();
+        fs::write(&outside, b"untouched").unwrap();
+
+        let wrapper = rpm_prefix.join("bin/wrapper");
+        fs::write(&wrapper, b"wrapper").unwrap();
+
+        let dangling = rpm_prefix.join("bin/dangling");
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent-target"), &dangling).unwrap();
+
+        let removed = remove_app_installed_files_in_prefix(
+            &[
+                "bin/wrapper".to_string(),
+                "bin/dangling".to_string(),
+                "../outside.txt".to_string(),
+                "/etc/passwd".to_string(),
+            ],
+            &rpm_prefix,
+        );
+
+        assert_eq!(removed, vec!["bin/wrapper", "bin/dangling"]);
+        assert!(!wrapper.exists());
+        assert!(fs::symlink_metadata(&dangling).is_err());
+        assert!(outside.exists());
     }
 }

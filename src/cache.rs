@@ -159,13 +159,11 @@ impl UpdateCache {
         removed
     }
 
-    /// Returns the managed tool owning a relative path (e.g. `bin/jq`) under `tool_prefix`.
+    /// Returns the managed package (tool or app) owning a relative path (e.g. `bin/jq`) under `tool_prefix`.
     pub fn file_owner(&self, rel_path: &str) -> Option<&CachedApp> {
-        self.apps.iter().find(|app| {
-            app.managed
-                && app.package_type == PackageType::Tool
-                && app.installed_files.iter().any(|f| f == rel_path)
-        })
+        self.apps
+            .iter()
+            .find(|app| app.managed && app.installed_files.iter().any(|f| f == rel_path))
     }
 
     /// Returns all managed tool dependencies that were not requested by the user and have no remaining dependents.
@@ -437,5 +435,42 @@ mod tests {
             parsed.apps[0].config_files.get("etc/demo.conf").map(String::as_str),
             Some("deadbeef")
         );
+    }
+
+    #[test]
+    fn test_file_owner_covers_managed_apps_and_tools() {
+        let cache = UpdateCache::new(vec![
+            CachedApp {
+                name: "BetterDisplay".to_string(),
+                package_type: PackageType::App,
+                managed: true,
+                installed_files: vec!["bin/betterdisplaycli".to_string()],
+                ..Default::default()
+            },
+            CachedApp {
+                name: "jq".to_string(),
+                package_type: PackageType::Tool,
+                managed: true,
+                installed_files: vec!["bin/jq".to_string()],
+                ..Default::default()
+            },
+            CachedApp {
+                name: "UnmanagedApp".to_string(),
+                package_type: PackageType::App,
+                managed: false,
+                installed_files: vec!["bin/ghost".to_string()],
+                ..Default::default()
+            },
+        ]);
+
+        assert_eq!(
+            cache.file_owner("bin/betterdisplaycli").map(|a| a.name.as_str()),
+            Some("BetterDisplay")
+        );
+        assert_eq!(
+            cache.file_owner("bin/jq").map(|a| a.name.as_str()),
+            Some("jq")
+        );
+        assert!(cache.file_owner("bin/ghost").is_none());
     }
 }

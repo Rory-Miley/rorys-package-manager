@@ -1,12 +1,12 @@
 use crate::formula;
-use crate::recipe::{LivecheckConfig, PackageType, Recipe, SourceConfig};
+use crate::recipe::{CaskBinary, LivecheckConfig, PackageType, Recipe, SourceConfig};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 #[derive(Deserialize, Debug)]
@@ -686,11 +686,63 @@ pub struct HomebrewCaskInfo {
     pub bundle_name: String,
     pub suite_dir: Option<String>,
     pub extra_bundles: Vec<String>,
+    pub cli_binaries: Vec<CaskBinary>,
     pub download_url: String,
     pub sha256: Option<String>,
     pub conflicts: Vec<String>,
     pub disabled: bool,
     pub disable_reason: Option<String>,
+}
+
+fn is_safe_relative_subpath(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains("#{") {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+fn parse_single_cask_binary(raw_src: &str, raw_target: Option<&str>) -> Option<CaskBinary> {
+    let trimmed = raw_src.trim();
+    let rel_src = if let Some(rest) = trimmed.strip_prefix("#{appdir}/") {
+        rest.trim_start_matches('/')
+    } else if let Some(rest) = trimmed.strip_prefix("/Applications/") {
+        rest.trim_start_matches('/')
+    } else {
+        return None;
+    };
+
+    if !is_safe_relative_subpath(rel_src) {
+        return None;
+    }
+
+    let target = if let Some(t) = raw_target {
+        let trimmed_t = t.trim();
+        if Path::new(trimmed_t)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        clean_artifact_name(trimmed_t)
+    } else {
+        clean_artifact_name(rel_src)
+    };
+
+    if target.is_empty() || target.contains('/') || target.contains('\\') {
+        return None;
+    }
+
+    Some(CaskBinary {
+        source: rel_src.to_string(),
+        target,
+    })
 }
 
 fn clean_artifact_name(raw: &str) -> String {
@@ -746,9 +798,10 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    // Extract suite_dir and all app bundles from artifacts
+    // Extract suite_dir, all app bundles, and cli_binaries from artifacts
     let mut suite_dir: Option<String> = None;
     let mut app_bundles: Vec<String> = Vec::new();
+    let mut cli_binaries: Vec<CaskBinary> = Vec::new();
     let mut push_unique_app = |raw: &str| {
         let cleaned = clean_artifact_name(raw);
         if cleaned.is_empty() {
@@ -759,6 +812,14 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
             .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
         {
             app_bundles.push(cleaned);
+        }
+    };
+    let mut push_unique_binary = |bin: CaskBinary| {
+        if !cli_binaries
+            .iter()
+            .any(|existing| existing.target.eq_ignore_ascii_case(&bin.target))
+        {
+            cli_binaries.push(bin);
         }
     };
 
@@ -792,6 +853,28 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
                     for item in app_val {
                         if let Some(s) = item.as_str() {
                             push_unique_app(s);
+                        }
+                    }
+                }
+            }
+
+            if let Some(bin_val) = art.get("binary").and_then(|v| v.as_array()) {
+                if let Some(target) = bin_val
+                    .get(1)
+                    .and_then(|v| v.get("target"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Some(src) = bin_val.first().and_then(|v| v.as_str()) {
+                        if let Some(bin) = parse_single_cask_binary(src, Some(target)) {
+                            push_unique_binary(bin);
+                        }
+                    }
+                } else {
+                    for item in bin_val {
+                        if let Some(src) = item.as_str() {
+                            if let Some(bin) = parse_single_cask_binary(src, None) {
+                                push_unique_binary(bin);
+                            }
                         }
                     }
                 }
@@ -869,6 +952,7 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
         bundle_name,
         suite_dir,
         extra_bundles,
+        cli_binaries,
         download_url,
         sha256,
         conflicts,
@@ -1105,6 +1189,46 @@ mod tests {
             vec!["RenamedHelper.app", "First.app", "Second.app"]
         );
         assert_eq!(info.sha256, None);
+    }
+
+    #[test]
+    fn test_parse_cask_json_cli_binaries() {
+        let json_str = r##"{
+            "token": "cli-test",
+            "name": ["CliTest"],
+            "url": "https://example.com/clitest.dmg",
+            "version": "1.0.0",
+            "sha256": "abc123",
+            "artifacts": [
+                {"app": ["CliTest.app"]},
+                {"binary": ["#{appdir}/Ghostty.app/Contents/MacOS/ghostty"]},
+                {"binary": ["#{appdir}/Visual Studio Code.app/Contents/Resources/app/bin/code", {"target": "code"}]},
+                {"binary": ["#{appdir}/Foo.app/Contents/MacOS/cli", {"target": "#{HOMEBREW_PREFIX}/bin/mycli"}]},
+                {"binary": ["#{staged_path}/betterdisplaycli.wrapper.sh"]},
+                {"binary": ["#{appdir}/../etc/passwd"]},
+                {"binary": ["#{appdir}/Duplicate.app/Contents/MacOS/CODE", {"target": "CODE"}]}
+            ]
+        }"##;
+
+        let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        let info = parse_cask_json_value(&val).unwrap();
+        assert_eq!(
+            info.cli_binaries,
+            vec![
+                CaskBinary {
+                    source: "Ghostty.app/Contents/MacOS/ghostty".to_string(),
+                    target: "ghostty".to_string(),
+                },
+                CaskBinary {
+                    source: "Visual Studio Code.app/Contents/Resources/app/bin/code".to_string(),
+                    target: "code".to_string(),
+                },
+                CaskBinary {
+                    source: "Foo.app/Contents/MacOS/cli".to_string(),
+                    target: "mycli".to_string(),
+                },
+            ]
+        );
     }
 }
 

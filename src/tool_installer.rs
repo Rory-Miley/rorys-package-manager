@@ -1082,9 +1082,14 @@ pub fn check_preflight_file_collisions(
                 continue;
             }
             if !link_overwrite_allows(link_overwrite, rel) {
+                let owner_kind = match owner.package_type {
+                    PackageType::Tool => "tool",
+                    PackageType::App => "app",
+                };
                 return Err(format!(
-                    "File collision: '{}' is already owned by rpm-managed tool '{}'.",
+                    "File collision: '{}' is already owned by rpm-managed {} '{}'.",
                     target.display(),
+                    owner_kind,
                     owner.name
                 ));
             }

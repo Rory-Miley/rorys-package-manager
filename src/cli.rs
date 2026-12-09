@@ -605,10 +605,19 @@ pub(crate) fn generate_cask_recipe_toml(
         artifact_lines.push_str(&format!("extra_bundles = [{}]\n", extras));
     }
 
+    let mut cli_binaries_block = String::new();
+    for bin in &info.cli_binaries {
+        cli_binaries_block.push_str(&format!(
+            "\n[[cli_binaries]]\nsource = \"{}\"\ntarget = \"{}\"\n",
+            bin.source.replace('\\', "\\\\").replace('"', "\\\""),
+            bin.target.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+
     match track {
         config::HomebrewTrack::Default | config::HomebrewTrack::Request => {
             format!(
-                "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"verified\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"homebrew_cask\"\ncask = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
+                "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"verified\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"homebrew_cask\"\ncask = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n{}",
                 info.name.replace('"', "\\\""),
                 info.token,
                 artifact_lines,
@@ -617,7 +626,8 @@ pub(crate) fn generate_cask_recipe_toml(
                 quarantine_strip,
                 conflicts_line,
                 info.token,
-                info.token
+                info.token,
+                cli_binaries_block
             )
         }
         config::HomebrewTrack::Upstream => {
@@ -627,7 +637,7 @@ pub(crate) fn generate_cask_recipe_toml(
                 let owner = &caps[1];
                 let repo = &caps[2];
                 format!(
-                    "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"github_release\"\nlocator = \"{}/{}\"\n\n[livecheck]\nstrategy = \"github_latest_release\"\n",
+                    "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"github_release\"\nlocator = \"{}/{}\"\n\n[livecheck]\nstrategy = \"github_latest_release\"\n{}",
                     info.name.replace('"', "\\\""),
                     info.token,
                     artifact_lines,
@@ -636,11 +646,12 @@ pub(crate) fn generate_cask_recipe_toml(
                     quarantine_strip,
                     conflicts_line,
                     owner,
-                    repo
+                    repo,
+                    cli_binaries_block
                 )
             } else {
                 format!(
-                    "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"direct_url\"\nurl_template = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
+                    "name = \"{}\"\naliases = [\"{}\"]\n{}origin = \"homebrew\"\ntrack = \"upstream\"\n{}{}quarantine_strip = {}\n{}\n[source]\ntype = \"direct_url\"\nurl_template = \"{}\"\n\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n{}",
                     info.name.replace('"', "\\\""),
                     info.token,
                     artifact_lines,
@@ -649,7 +660,8 @@ pub(crate) fn generate_cask_recipe_toml(
                     quarantine_strip,
                     conflicts_line,
                     info.download_url,
-                    info.token
+                    info.token,
+                    cli_binaries_block
                 )
             }
         }
@@ -1062,6 +1074,7 @@ fn cmd_install(
     }
 
     let mut batch: Vec<installer::BatchInstallTask> = Vec::new();
+    let mut installed_app_names: Vec<String> = Vec::new();
 
     // 1. Prepare App tasks
     for recipe in app_recipes {
@@ -1123,6 +1136,7 @@ fn cmd_install(
             );
         }
 
+        installed_app_names.push(recipe.name.clone());
         batch.push(installer::BatchInstallTask {
             name: recipe.name.clone(),
             package_type: PackageType::App,
@@ -1327,11 +1341,16 @@ fn cmd_install(
                     );
                 }
             }
-            if !installed_tool_names.is_empty() {
+            if !installed_tool_names.is_empty() || !installed_app_names.is_empty() {
                 if let Ok(updated_cache) = cache::load_cache_or_empty() {
                     let mut exposed_execs: Vec<String> = Vec::new();
                     for name in &installed_tool_names {
                         if let Some(entry) = updated_cache.find_by_type(name, PackageType::Tool) {
+                            exposed_execs.extend(entry.installed_files.iter().cloned());
+                        }
+                    }
+                    for name in &installed_app_names {
+                        if let Some(entry) = updated_cache.find_by_type(name, PackageType::App) {
                             exposed_execs.extend(entry.installed_files.iter().cloned());
                         }
                     }
@@ -1976,6 +1995,7 @@ formula = "emacs"
             bundle_name: "VLC.app".to_string(),
             suite_dir: None,
             extra_bundles: vec![],
+            cli_binaries: vec![],
             download_url: "https://example.com/vlc.dmg".to_string(),
             sha256: Some("abc".to_string()),
             conflicts: vec![],
@@ -2104,6 +2124,7 @@ cask = "vlc"
             bundle_name: String::new(),
             suite_dir: Some("KiCad".to_string()),
             extra_bundles: vec![],
+            cli_binaries: vec![],
             download_url: "https://github.com/KiCad/kicad-source-mirror/releases/download/10.0.8/kicad.dmg".to_string(),
             sha256: Some("deadbeef".to_string()),
             conflicts: vec![],
@@ -2133,6 +2154,7 @@ cask = "vlc"
             bundle_name: "Main.app".to_string(),
             suite_dir: None,
             extra_bundles: vec!["Helper.app".to_string(), "Aux.app".to_string()],
+            cli_binaries: vec![],
             download_url: "https://example.com/multi.dmg".to_string(),
             sha256: None,
             conflicts: vec![],
@@ -2178,5 +2200,60 @@ cask = "vlc"
             parse_migrate_scope(&mk(&["rpm", "migrate", "--apps", "--tools"])),
             migrate::MigrateScope::Both
         );
+    }
+
+    #[test]
+    fn test_generate_cask_recipe_toml_cli_binaries_roundtrip() {
+        let bins = vec![
+            recipe::CaskBinary {
+                source: "Visual Studio Code.app/Contents/Resources/app/bin/code".to_string(),
+                target: "code".to_string(),
+            },
+            recipe::CaskBinary {
+                source: "Visual Studio Code.app/Contents/Resources/app/bin/code-tunnel".to_string(),
+                target: "code-tunnel".to_string(),
+            },
+        ];
+
+        let gh_info = network::HomebrewCaskInfo {
+            token: "visual-studio-code".to_string(),
+            name: "Visual Studio Code".to_string(),
+            desc: Some("Code editor".to_string()),
+            homepage: Some("https://code.visualstudio.com/".to_string()),
+            version: "1.95.0".to_string(),
+            bundle_name: "Visual Studio Code.app".to_string(),
+            suite_dir: None,
+            extra_bundles: vec![],
+            cli_binaries: bins.clone(),
+            download_url: "https://github.com/microsoft/vscode/releases/download/1.95.0/VSCode-darwin-arm64.zip".to_string(),
+            sha256: Some("deadbeef".to_string()),
+            conflicts: vec![],
+            disabled: false,
+            disable_reason: None,
+        };
+
+        for (track, expected_track) in [
+            (config::HomebrewTrack::Default, "verified"),
+            (config::HomebrewTrack::Upstream, "upstream"),
+        ] {
+            let toml_str = generate_cask_recipe_toml(&gh_info, track, false);
+            let parsed: recipe::Recipe = toml::from_str(&toml_str).unwrap();
+            assert_eq!(parsed.name, "Visual Studio Code");
+            assert_eq!(parsed.origin.as_deref(), Some("homebrew"));
+            assert_eq!(parsed.track.as_deref(), Some(expected_track));
+            assert_eq!(parsed.cli_binaries, bins);
+        }
+
+        let direct_info = network::HomebrewCaskInfo {
+            download_url: "https://update.code.visualstudio.com/1.95.0/darwin-arm64/stable".to_string(),
+            ..gh_info
+        };
+        let direct_toml =
+            generate_cask_recipe_toml(&direct_info, config::HomebrewTrack::Upstream, false);
+        let parsed_direct: recipe::Recipe = toml::from_str(&direct_toml).unwrap();
+        assert_eq!(parsed_direct.name, "Visual Studio Code");
+        assert_eq!(parsed_direct.origin.as_deref(), Some("homebrew"));
+        assert_eq!(parsed_direct.track.as_deref(), Some("upstream"));
+        assert_eq!(parsed_direct.cli_binaries, bins);
     }
 }

@@ -6,6 +6,18 @@ This file tracks planned features, enhancements, and roadmap items for `rpm`. Wo
 
 ## High Priority
 
+- [ ] **Cap Download & Install Progress Bar Max Width**
+  - Limit the maximum width of download and install progress bars (`src/progress.rs`) to half the horizontal terminal width (`term_width / 2`) so bars remain compact and readable on wide screens while still scaling down cleanly on narrow terminals.
+
+- [ ] **Streamlined & Responsive `rpm update` Output**
+  - Only list packages that have an available update by default in `rpm update` (`src/cli.rs`), omitting up-to-date packages with identical local and upstream versions (full listing can remain available under `-v` / `--verbose`).
+  - Remove the redundant `(Current)` suffix when local and upstream versions match, since `==` already indicates equality and removing it keeps version lines shorter.
+  - Display `rpm update` entries in a responsive 2-column layout on wider terminals, automatically falling back to a single column when terminal width is constrained.
+
+- [ ] **Concurrent Package Downloads**
+  - Download multiple packages simultaneously (with bounded concurrency) during `rpm upgrade` and multi-package/dependency installs so transfers are not bottlenecked by single-host upstream server speed limits.
+  - Support coordinated multi-bar progress rendering (`src/progress.rs`) while preserving single-pass SHA-256 verification and atomic `.part` staging promotion per download.
+
 - [ ] **Modernise `README.md` & Add Operation Demo GIF**
   - Restructure `README.md` to present core app functionality and CLI usage first.
   - Remove feature section bloat for a cleaner, more concise layout.

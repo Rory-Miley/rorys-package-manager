@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.6.1] - 2026-12-08
+
+### Fixed & Added
+- **Homebrew Cask CLI Wrapper & `binary` Artifact Support (`migrate`, `install`, `upgrade`, `uninstall`)**:
+  - **Migration CLI Adoption (`src/migrate.rs`)**: Before removing `<caskroom>/<token>`, detects symlinks in Homebrew's `bin/` pointing into `<caskroom>/<token>` (including relative symlinks like `../Caskroom/...`) or the migrated `/Applications/<bundle>` targets. Copies Caskroom wrapper scripts/standalone binaries or recreates `/Applications/...` symlinks into `<rpm_prefix>/bin/<name>` with unmanaged/cross-package collision protection, tracks them in `CachedApp.installed_files`, and removes the old Homebrew `bin/` symlink (skipped in Dev Mode).
+  - **Cask `binary` Artifacts (`src/network.rs`, `src/recipe.rs`, `src/installer.rs`, `src/cli.rs`)**: Added `CaskBinary` and `[[cli_binaries]]` recipe support parsed from Homebrew Cask JSON `artifacts[*].binary` (`#{appdir}/...` paths and `target` aliases). `rpm install` and `rpm upgrade` automatically create/maintain `/opt/rpm/bin/<cli>` symlinks, preserve migrated Caskroom wrappers across upgrades, prune stale links, and surface `$PATH` hints when needed.
+  - **Unified Ownership & Clean Uninstall (`src/cache.rs`, `src/tool_installer.rs`, `src/installer.rs`)**: Extended `UpdateCache::file_owner` across both managed apps and CLI tools, and updated `uninstall_app` to remove all tracked `installed_files` (including dangling symlinks) cleanly.
+
+---
+
 ## [0.6.0] - 2026-12-07
 
 ### Added

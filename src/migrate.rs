@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::cache::{self, CachedApp, UpdateCache};
@@ -12,7 +13,7 @@ use crate::installer;
 use crate::local;
 use crate::network::{self, HomebrewCaskInfo};
 use crate::paths;
-use crate::recipe::{self, PackageType, Recipe, RecipeOrigin};
+use crate::recipe::{self, CaskBinary, PackageType, Recipe, RecipeOrigin};
 use crate::tool_installer;
 use crate::version::{self, VersionComparison};
 
@@ -541,30 +542,91 @@ pub fn load_local_cask_metadata(caskroom_path: &Path, token: &str) -> Option<Hom
     Some(info)
 }
 
-fn find_homebrew_bin_symlinks_into(caskroom_path: &Path) -> Vec<PathBuf> {
+#[derive(Debug, Clone)]
+enum HomebrewCaskBinKind {
+    CaskroomFile(PathBuf),
+    AppBundleTarget(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+struct HomebrewCaskBinLink {
+    name: String,
+    hb_link_path: PathBuf,
+    kind: HomebrewCaskBinKind,
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::RootDir)) {
+                    out.pop();
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+fn resolve_symlink_target(link_dir: &Path, raw_target: &Path) -> PathBuf {
+    if raw_target.is_absolute() {
+        normalize_lexical(raw_target)
+    } else {
+        normalize_lexical(&link_dir.join(raw_target))
+    }
+}
+
+fn find_homebrew_cask_bin_links(
+    caskroom_path: &Path,
+    app_targets: &[PathBuf],
+) -> Vec<HomebrewCaskBinLink> {
     let mut hits = Vec::new();
     let Some(prefix) = caskroom_path.parent().and_then(|c| c.parent()) else {
         return hits;
     };
     let bin_dir = prefix.join("bin");
-    if let Ok(entries) = fs::read_dir(bin_dir) {
+    let norm_caskroom = normalize_lexical(caskroom_path);
+    let norm_targets: Vec<PathBuf> = app_targets.iter().map(|p| normalize_lexical(p)).collect();
+
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if let Ok(target) = fs::read_link(&p) {
-                if target.starts_with(caskroom_path) {
-                    hits.push(p);
+            let Some(name) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            if let Ok(raw_target) = fs::read_link(&p) {
+                let resolved = resolve_symlink_target(&bin_dir, &raw_target);
+                if resolved.starts_with(&norm_caskroom) {
+                    hits.push(HomebrewCaskBinLink {
+                        name,
+                        hb_link_path: p,
+                        kind: HomebrewCaskBinKind::CaskroomFile(resolved),
+                    });
+                } else if norm_targets.iter().any(|t| resolved.starts_with(t)) {
+                    hits.push(HomebrewCaskBinLink {
+                        name,
+                        hb_link_path: p,
+                        kind: HomebrewCaskBinKind::AppBundleTarget(resolved),
+                    });
                 }
             }
         }
     }
+    hits.sort_by(|a, b| a.name.cmp(&b.name));
     hits
 }
 
 /// Adopts a single Homebrew cask into `rpm` without touching `/Applications/<bundle_name>`:
 /// 1. Verifies `/Applications/<bundle>` is an intact non-symlink directory.
 /// 2. Reuses matching native recipe or writes `recipes/homebrew/cask/<token>.toml`.
-/// 3. Registers `managed = true` in `cache`.
-/// 4. Removes `<caskroom>/<token>` receipt directory to disown from Homebrew.
+/// 3. Adopts companion Homebrew CLI wrappers/symlinks into `<rpm_prefix>/bin/`.
+/// 4. Registers `managed = true` and `installed_files` in `cache`.
+/// 5. Removes `<caskroom>/<token>` receipt directory to disown from Homebrew.
 #[allow(clippy::too_many_arguments)]
 pub fn migrate_cask_in_dirs(
     cask: &MigrableCask,
@@ -572,6 +634,8 @@ pub fn migrate_cask_in_dirs(
     native_recipe: Option<&Recipe>,
     track: HomebrewTrack,
     recipes_dir: &Path,
+    rpm_prefix: &Path,
+    remove_hb_bin_links: bool,
     cache: &mut UpdateCache,
     dry_run: bool,
     stamp_xattr: bool,
@@ -592,6 +656,7 @@ pub fn migrate_cask_in_dirs(
         ));
     }
 
+    let mut app_targets = vec![cask.app_path.clone()];
     if let Some(apps_parent) = cask.app_path.parent() {
         for extra in &cask.extra_bundles {
             let extra_path = apps_parent.join(extra);
@@ -609,72 +674,263 @@ pub fn migrate_cask_in_dirs(
                     cask.token
                 ));
             }
+            app_targets.push(extra_path);
         }
     }
 
-    let bin_links = find_homebrew_bin_symlinks_into(&cask.caskroom_path);
-    if !bin_links.is_empty() {
-        for link in &bin_links {
-            println!(
-                "  \x1b[33mNotice:\x1b[0m '{}' has a Homebrew CLI symlink at {} (removing Caskroom receipt will break that symlink).",
-                cask.token,
-                link.display()
-            );
-        }
-    }
+    let bin_links = find_homebrew_cask_bin_links(&cask.caskroom_path, &app_targets);
 
     // 2. Resolve canonical name, recipe, remote metadata
-    let (canonical_name, remote_version, download_url, sha256) = if let Some(nat) = native_recipe {
-        let (r_ver, d_url, r_sha) = network::resolve_recipe_info(nat).unwrap_or_else(|_| {
+    let (canonical_name, remote_version, download_url, sha256, recipe_cli_binaries) =
+        if let Some(nat) = native_recipe {
+            let (r_ver, d_url, r_sha) = network::resolve_recipe_info(nat).unwrap_or_else(|_| {
+                (
+                    cask.local_version.clone(),
+                    String::new(),
+                    nat.sha256.clone(),
+                )
+            });
             (
-                cask.local_version.clone(),
-                String::new(),
-                nat.sha256.clone(),
+                nat.name.clone(),
+                r_ver,
+                d_url,
+                r_sha,
+                nat.cli_binaries.clone(),
             )
-        });
-        (nat.name.clone(), r_ver, d_url, r_sha)
-    } else {
-        let mut info = cask_info
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "Could not fetch metadata for '{}' from Homebrew Cask API (no local receipt JSON either); leaving Caskroom untouched.",
-                    cask.token
-                )
-            })?;
-        if cask.is_suite && info.suite_dir.is_none() {
-            info.suite_dir = Some(cask.bundle_name.clone());
-            info.bundle_name.clear();
+        } else {
+            let mut info = cask_info
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Could not fetch metadata for '{}' from Homebrew Cask API (no local receipt JSON either); leaving Caskroom untouched.",
+                        cask.token
+                    )
+                })?;
+            if cask.is_suite && info.suite_dir.is_none() {
+                info.suite_dir = Some(cask.bundle_name.clone());
+                info.bundle_name.clear();
+            }
+            if !cask.extra_bundles.is_empty() && info.extra_bundles.is_empty() {
+                info.extra_bundles = cask.extra_bundles.clone();
+            }
+            let toml_content = cli::generate_cask_recipe_toml(&info, track, false);
+            if !dry_run {
+                let cask_dir = recipes_dir.join("homebrew").join("cask");
+                fs::create_dir_all(&cask_dir).map_err(|e| {
+                    format!(
+                        "Failed to create recipe dir {}: {}",
+                        cask_dir.display(),
+                        e
+                    )
+                })?;
+                let recipe_path = cask_dir.join(format!("{}.toml", info.token));
+                fs::write(&recipe_path, &toml_content).map_err(|e| {
+                    format!(
+                        "Failed to write recipe {}: {}",
+                        recipe_path.display(),
+                        e
+                    )
+                })?;
+            }
+            (
+                info.name,
+                info.version,
+                info.download_url,
+                info.sha256,
+                info.cli_binaries,
+            )
+        };
+
+    // 3. Adopt Homebrew CLI wrappers / symlinks BEFORE removing Caskroom receipt
+    let mut adopted_files: Vec<String> = Vec::new();
+    let mut adopted_names: Vec<String> = Vec::new();
+    let norm_caskroom = normalize_lexical(&cask.caskroom_path);
+    let norm_caskroom_str = norm_caskroom.to_string_lossy().into_owned();
+    let raw_caskroom_str = cask.caskroom_path.to_string_lossy().into_owned();
+
+    for link in &bin_links {
+        let rel_path = format!("bin/{}", link.name);
+        let dest = rpm_prefix.join(&rel_path);
+
+        if let Some(owner) = cache.file_owner(&rel_path) {
+            if !owner.name.eq_ignore_ascii_case(&canonical_name) {
+                println!(
+                    "  \x1b[33mNotice:\x1b[0m Skipping CLI '{}' for '{}': '{}' is already owned by '{}'.",
+                    link.name,
+                    cask.token,
+                    dest.display(),
+                    owner.name
+                );
+                continue;
+            }
+        } else if fs::symlink_metadata(&dest).is_ok() {
+            println!(
+                "  \x1b[33mNotice:\x1b[0m Skipping CLI '{}' for '{}': unmanaged file exists at {}.",
+                link.name,
+                cask.token,
+                dest.display()
+            );
+            continue;
         }
-        if !cask.extra_bundles.is_empty() && info.extra_bundles.is_empty() {
-            info.extra_bundles = cask.extra_bundles.clone();
+
+        if dry_run {
+            println!("  \x1b[90m↳ Would adopt CLI:\x1b[0m {}", link.name);
+            continue;
         }
-        let toml_content = cli::generate_cask_recipe_toml(&info, track, false);
-        if !dry_run {
-            let cask_dir = recipes_dir.join("homebrew").join("cask");
-            fs::create_dir_all(&cask_dir).map_err(|e| {
-                format!(
-                    "Failed to create recipe dir {}: {}",
-                    cask_dir.display(),
-                    e
-                )
-            })?;
-            let recipe_path = cask_dir.join(format!("{}.toml", info.token));
-            fs::write(&recipe_path, &toml_content).map_err(|e| {
-                format!(
-                    "Failed to write recipe {}: {}",
-                    recipe_path.display(),
-                    e
-                )
-            })?;
+
+        let bin_dir = rpm_prefix.join("bin");
+        if let Err(e) = fs::create_dir_all(&bin_dir) {
+            println!(
+                "  \x1b[33mWarning:\x1b[0m Failed to create {}: {} (skipping CLI '{}').",
+                bin_dir.display(),
+                e,
+                link.name
+            );
+            continue;
         }
-        (
-            info.name,
-            info.version,
-            info.download_url,
-            info.sha256,
-        )
-    };
+
+        if fs::symlink_metadata(&dest).is_ok() {
+            if let Err(e) = fs::remove_file(&dest) {
+                println!(
+                    "  \x1b[33mWarning:\x1b[0m Failed to replace {}: {} (skipping CLI '{}').",
+                    dest.display(),
+                    e,
+                    link.name
+                );
+                continue;
+            }
+        }
+
+        let adopted_ok = match &link.kind {
+            HomebrewCaskBinKind::AppBundleTarget(app_target) => {
+                match std::os::unix::fs::symlink(app_target, &dest) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        println!(
+                            "  \x1b[33mWarning:\x1b[0m Failed to symlink {} -> {}: {}.",
+                            dest.display(),
+                            app_target.display(),
+                            e
+                        );
+                        false
+                    }
+                }
+            }
+            HomebrewCaskBinKind::CaskroomFile(src_file) => match fs::metadata(src_file) {
+                Ok(src_meta) if src_meta.is_file() => match fs::read(src_file) {
+                    Ok(bytes) => {
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            if (!norm_caskroom_str.is_empty() && text.contains(&norm_caskroom_str))
+                                || (!raw_caskroom_str.is_empty() && text.contains(&raw_caskroom_str))
+                            {
+                                println!(
+                                    "  \x1b[33mWarning:\x1b[0m Adopted CLI '{}' contains a reference to removed Caskroom path {}.",
+                                    link.name,
+                                    cask.caskroom_path.display()
+                                );
+                            }
+                        }
+                        match fs::write(&dest, &bytes) {
+                            Ok(()) => {
+                                let mode = src_meta.permissions().mode() | 0o111;
+                                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode));
+                                true
+                            }
+                            Err(e) => {
+                                println!(
+                                    "  \x1b[33mWarning:\x1b[0m Failed to copy CLI {} -> {}: {}.",
+                                    src_file.display(),
+                                    dest.display(),
+                                    e
+                                );
+                                false
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!(
+                            "  \x1b[33mWarning:\x1b[0m Failed to read {}: {}.",
+                            src_file.display(),
+                            e
+                        );
+                        false
+                    }
+                },
+                _ => {
+                    println!(
+                        "  \x1b[33mWarning:\x1b[0m Homebrew CLI target {} is missing or not a regular file; skipping '{}'.",
+                        src_file.display(),
+                        link.name
+                    );
+                    false
+                }
+            },
+        };
+
+        if adopted_ok {
+            if !adopted_files.iter().any(|f| f == &rel_path) {
+                adopted_files.push(rel_path);
+            }
+            adopted_names.push(link.name.clone());
+
+            if remove_hb_bin_links
+                && fs::symlink_metadata(&link.hb_link_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                if let Err(e) = fs::remove_file(&link.hb_link_path) {
+                    println!(
+                        "  \x1b[33mWarning:\x1b[0m Adopted CLI '{}', but failed to remove Homebrew symlink {}: {}.",
+                        link.name,
+                        link.hb_link_path.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    if !dry_run && !recipe_cli_binaries.is_empty() {
+        if let Some(apps_parent) = cask.app_path.parent() {
+            let remaining: Vec<CaskBinary> = recipe_cli_binaries
+                .into_iter()
+                .filter(|b| {
+                    let rel = format!("bin/{}", b.target);
+                    !adopted_files.iter().any(|f| f == &rel)
+                })
+                .collect();
+            if !remaining.is_empty() {
+                let sync_out = installer::sync_app_cli_binaries_in_dirs(
+                    &canonical_name,
+                    &remaining,
+                    &adopted_files,
+                    apps_parent,
+                    rpm_prefix,
+                    cache,
+                );
+                for w in &sync_out.warnings {
+                    println!("  \x1b[33mWarning:\x1b[0m {}", w);
+                }
+                for f in sync_out.installed_files {
+                    if !adopted_files.iter().any(|existing| existing == &f) {
+                        adopted_files.push(f);
+                    }
+                }
+                for linked_name in sync_out.linked {
+                    if !adopted_names.iter().any(|n| n == &linked_name) {
+                        adopted_names.push(linked_name);
+                    }
+                }
+            }
+        }
+    }
+
+    if !dry_run && !adopted_names.is_empty() {
+        println!(
+            "  \x1b[90m↳ Adopted CLI:\x1b[0m {}",
+            adopted_names.join(", ")
+        );
+    }
 
     let update_available = if remote_version.is_empty() {
         false
@@ -682,7 +938,7 @@ pub fn migrate_cask_in_dirs(
         version::compare(&cask.local_version, &remote_version) == VersionComparison::UpdateAvailable
     };
 
-    // 3. Register in rpm cache BEFORE removing Homebrew Caskroom record
+    // 4. Register in rpm cache BEFORE removing Homebrew Caskroom record
     if !dry_run {
         cache.upsert_by_type(CachedApp {
             name: canonical_name.clone(),
@@ -693,13 +949,14 @@ pub fn migrate_cask_in_dirs(
             update_available,
             managed: true,
             sha256,
+            installed_files: adopted_files,
             ..Default::default()
         });
         if stamp_xattr {
             local::set_path_rpm_version(&cask.app_path, &cask.local_version);
         }
 
-        // 4. Disown from Homebrew by removing ONLY the Caskroom receipt folder
+        // 5. Disown from Homebrew by removing ONLY the Caskroom receipt folder
         if cask.caskroom_path.exists() {
             fs::remove_dir_all(&cask.caskroom_path).map_err(|e| {
                 format!(
@@ -938,6 +1195,8 @@ fn run_homebrew_app_migration_inner(
             native_recipe,
             effective_track,
             &recipes_dir,
+            &paths::tool_prefix_abs(),
+            !paths::is_dev_mode(),
             &mut cache,
             dry_run,
             true,
@@ -2340,6 +2599,7 @@ mod tests {
             bundle_name: bundle.to_string(),
             suite_dir: None,
             extra_bundles: vec![],
+            cli_binaries: vec![],
             download_url: "https://example.com/app.dmg".to_string(),
             sha256: Some("abc123".to_string()),
             conflicts: vec![],
@@ -2428,6 +2688,7 @@ mod tests {
         let discovered = discover_homebrew_casks(&caskroom, &apps, &[], &cache).unwrap();
         assert_eq!(discovered.eligible.len(), 1);
 
+        let rpm_prefix = tmp.path().join("rpm");
         let info = make_cask_info("ghostty", "Ghostty", "Ghostty.app", "1.4.1");
         let name = migrate_cask_in_dirs(
             &discovered.eligible[0],
@@ -2435,6 +2696,8 @@ mod tests {
             None,
             HomebrewTrack::Default,
             &recipes_dir,
+            &rpm_prefix,
+            true,
             &mut cache,
             false,
             false,
@@ -2481,12 +2744,15 @@ mod tests {
         let discovered = discover_homebrew_casks(&caskroom, &apps, &[], &cache).unwrap();
         let info = make_cask_info("vlc", "VLC", "VLC.app", "3.0.21");
 
+        let rpm_prefix = tmp.path().join("rpm");
         migrate_cask_in_dirs(
             &discovered.eligible[0],
             Some(&info),
             None,
             HomebrewTrack::Default,
             &recipes_dir,
+            &rpm_prefix,
+            true,
             &mut cache,
             true,
             false,
@@ -2525,6 +2791,7 @@ mod tests {
             already_managed: false,
             native_recipe_name: None,
         };
+        let rpm_prefix = tmp.path().join("rpm");
         let mut cache = UpdateCache::new(vec![]);
         let err = migrate_cask_in_dirs(
             &bad_cask,
@@ -2532,6 +2799,8 @@ mod tests {
             None,
             HomebrewTrack::Default,
             &recipes_dir,
+            &rpm_prefix,
+            true,
             &mut cache,
             false,
             false,
@@ -2569,6 +2838,8 @@ strategy = "github_latest_release"
             Some(&native_rec),
             HomebrewTrack::Default,
             &recipes_dir,
+            &rpm_prefix,
+            true,
             &mut cache,
             false,
             false,
@@ -2621,12 +2892,15 @@ strategy = "github_latest_release"
         let mut info = make_cask_info("kicad", "KiCad", "", "10.0.9");
         info.suite_dir = Some("KiCad".to_string());
 
+        let rpm_prefix = tmp.path().join("rpm");
         migrate_cask_in_dirs(
             &disc.eligible[0],
             Some(&info),
             None,
             HomebrewTrack::Default,
             &recipes_dir,
+            &rpm_prefix,
+            true,
             &mut cache,
             false,
             false,
@@ -2677,12 +2951,15 @@ strategy = "github_latest_release"
         let mut info = make_cask_info("multitool", "MultiTool", "Alpha.app", "2.0.0");
         info.extra_bundles = vec!["Beta.app".to_string()];
 
+        let rpm_prefix = tmp.path().join("rpm");
         migrate_cask_in_dirs(
             &disc.eligible[0],
             Some(&info),
             None,
             HomebrewTrack::Default,
             &recipes_dir,
+            &rpm_prefix,
+            true,
             &mut cache,
             false,
             false,
@@ -2943,5 +3220,191 @@ strategy = "github_latest_release"
             NonRelocatableAction::InstallUnpatched
         );
         assert!(parse_non_relocatable_choice("9").is_err());
+    }
+
+    #[test]
+    fn test_migrate_cask_adopts_caskroom_wrapper_script_and_removes_hb_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hb_prefix = tmp.path().join("homebrew");
+        let caskroom = hb_prefix.join("Caskroom");
+        let hb_bin = hb_prefix.join("bin");
+        let apps = tmp.path().join("Applications");
+        let recipes_dir = tmp.path().join("recipes");
+        let rpm_prefix = tmp.path().join("rpm");
+        fs::create_dir_all(&caskroom).unwrap();
+        fs::create_dir_all(&hb_bin).unwrap();
+        fs::create_dir_all(&apps).unwrap();
+
+        let app_path = make_mock_app(&apps, "BetterDisplay.app", "5.3.3");
+        let cr_ver = caskroom.join("betterdisplay/5.3.3");
+        fs::create_dir_all(&cr_ver).unwrap();
+        symlink(&app_path, cr_ver.join("BetterDisplay.app")).unwrap();
+
+        let wrapper_script = cr_ver.join("betterdisplaycli.wrapper.sh");
+        fs::write(
+            &wrapper_script,
+            "#!/bin/sh\nexec '/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay' \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Relative symlink like Homebrew creates: ../Caskroom/betterdisplay/5.3.3/betterdisplaycli.wrapper.sh
+        let hb_link = hb_bin.join("betterdisplaycli");
+        symlink(
+            "../Caskroom/betterdisplay/5.3.3/betterdisplaycli.wrapper.sh",
+            &hb_link,
+        )
+        .unwrap();
+
+        let mut cache = UpdateCache::new(vec![]);
+        let disc = discover_homebrew_casks(&caskroom, &apps, &[], &cache).unwrap();
+        assert_eq!(disc.eligible.len(), 1);
+
+        let info = make_cask_info("betterdisplay", "BetterDisplay", "BetterDisplay.app", "5.3.3");
+        migrate_cask_in_dirs(
+            &disc.eligible[0],
+            Some(&info),
+            None,
+            HomebrewTrack::Default,
+            &recipes_dir,
+            &rpm_prefix,
+            true,
+            &mut cache,
+            false,
+            false,
+        )
+        .unwrap();
+
+        // Wrapper copied as an executable file into rpm_prefix/bin/betterdisplaycli
+        let adopted = rpm_prefix.join("bin/betterdisplaycli");
+        let meta = fs::symlink_metadata(&adopted).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.is_file());
+        assert_ne!(meta.permissions().mode() & 0o111, 0);
+        assert!(fs::read_to_string(&adopted)
+            .unwrap()
+            .contains("/Applications/BetterDisplay.app"));
+
+        // Old Homebrew symlink and Caskroom receipt removed
+        assert!(fs::symlink_metadata(&hb_link).is_err());
+        assert!(!caskroom.join("betterdisplay").exists());
+
+        // Cache tracks bin/betterdisplaycli in installed_files
+        let cached = cache.find_by_type("BetterDisplay", PackageType::App).unwrap();
+        assert_eq!(cached.installed_files, vec!["bin/betterdisplaycli"]);
+    }
+
+    #[test]
+    fn test_migrate_cask_adopts_app_bundle_symlink_and_preserves_hb_link_in_dev_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hb_prefix = tmp.path().join("homebrew");
+        let caskroom = hb_prefix.join("Caskroom");
+        let hb_bin = hb_prefix.join("bin");
+        let apps = tmp.path().join("Applications");
+        let recipes_dir = tmp.path().join("recipes");
+        let rpm_prefix = tmp.path().join("rpm");
+        fs::create_dir_all(&caskroom).unwrap();
+        fs::create_dir_all(&hb_bin).unwrap();
+        fs::create_dir_all(&apps).unwrap();
+
+        let app_path = make_mock_app(&apps, "Ghostty.app", "1.4.0");
+        let in_bundle_cli = app_path.join("Contents/MacOS/ghostty");
+        fs::write(&in_bundle_cli, b"ghostty-cli").unwrap();
+
+        let cr_ver = caskroom.join("ghostty/1.4.0");
+        fs::create_dir_all(&cr_ver).unwrap();
+        symlink(&app_path, cr_ver.join("Ghostty.app")).unwrap();
+
+        let hb_link = hb_bin.join("ghostty");
+        symlink(&in_bundle_cli, &hb_link).unwrap();
+
+        let mut cache = UpdateCache::new(vec![]);
+        let disc = discover_homebrew_casks(&caskroom, &apps, &[], &cache).unwrap();
+
+        let mut info = make_cask_info("ghostty", "Ghostty", "Ghostty.app", "1.4.0");
+        info.cli_binaries = vec![CaskBinary {
+            source: "Ghostty.app/Contents/MacOS/ghostty".to_string(),
+            target: "ghostty".to_string(),
+        }];
+
+        migrate_cask_in_dirs(
+            &disc.eligible[0],
+            Some(&info),
+            None,
+            HomebrewTrack::Default,
+            &recipes_dir,
+            &rpm_prefix,
+            false, // Dev Mode: preserve Homebrew symlink
+            &mut cache,
+            false,
+            false,
+        )
+        .unwrap();
+
+        // rpm_prefix/bin/ghostty created as symlink into Ghostty.app
+        let rpm_link = rpm_prefix.join("bin/ghostty");
+        assert_eq!(fs::read_link(&rpm_link).unwrap(), in_bundle_cli);
+        // Homebrew symlink preserved when remove_hb_bin_links = false
+        assert!(fs::symlink_metadata(&hb_link).unwrap().file_type().is_symlink());
+        assert_eq!(
+            cache.find_by_type("Ghostty", PackageType::App).unwrap().installed_files,
+            vec!["bin/ghostty"]
+        );
+    }
+
+    #[test]
+    fn test_migrate_cask_refuses_to_overwrite_unmanaged_cli_in_rpm_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hb_prefix = tmp.path().join("homebrew");
+        let caskroom = hb_prefix.join("Caskroom");
+        let hb_bin = hb_prefix.join("bin");
+        let apps = tmp.path().join("Applications");
+        let recipes_dir = tmp.path().join("recipes");
+        let rpm_prefix = tmp.path().join("rpm");
+        fs::create_dir_all(&caskroom).unwrap();
+        fs::create_dir_all(&hb_bin).unwrap();
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(rpm_prefix.join("bin")).unwrap();
+
+        let app_path = make_mock_app(&apps, "CustomApp.app", "1.0.0");
+        let cr_ver = caskroom.join("customapp/1.0.0");
+        fs::create_dir_all(&cr_ver).unwrap();
+        symlink(&app_path, cr_ver.join("CustomApp.app")).unwrap();
+
+        let wrapper = cr_ver.join("customcli.wrapper.sh");
+        fs::write(&wrapper, b"#!/bin/sh\necho hb\n").unwrap();
+        let hb_link = hb_bin.join("customcli");
+        symlink(&wrapper, &hb_link).unwrap();
+
+        // Existing unmanaged file at rpm_prefix/bin/customcli
+        let existing_unmanaged = rpm_prefix.join("bin/customcli");
+        fs::write(&existing_unmanaged, b"user-script").unwrap();
+
+        let mut cache = UpdateCache::new(vec![]);
+        let disc = discover_homebrew_casks(&caskroom, &apps, &[], &cache).unwrap();
+        let info = make_cask_info("customapp", "CustomApp", "CustomApp.app", "1.0.0");
+
+        migrate_cask_in_dirs(
+            &disc.eligible[0],
+            Some(&info),
+            None,
+            HomebrewTrack::Default,
+            &recipes_dir,
+            &rpm_prefix,
+            true,
+            &mut cache,
+            false,
+            false,
+        )
+        .unwrap();
+
+        // Unmanaged file untouched, HB symlink untouched, not claimed in installed_files
+        assert_eq!(fs::read_to_string(&existing_unmanaged).unwrap(), "user-script");
+        assert!(fs::symlink_metadata(&hb_link).unwrap().file_type().is_symlink());
+        assert!(cache
+            .find_by_type("CustomApp", PackageType::App)
+            .unwrap()
+            .installed_files
+            .is_empty());
     }
 }
