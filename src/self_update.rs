@@ -3,6 +3,7 @@ use crate::local;
 use crate::network;
 use crate::paths;
 use crate::progress::TREE_LAST_INDENT;
+use crate::recipe::Recipe;
 use crate::version::{self, VersionComparison};
 use std::fs;
 use std::io::{self, Write};
@@ -471,6 +472,34 @@ fn swap_binary_with_sudo_fallback(new_binary: &Path, target_binary: &Path) -> Re
     }
 }
 
+fn cleanup_broken_recipe_stub(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    if toml::from_str::<Recipe>(&content).is_err() {
+        return fs::remove_file(path).is_ok();
+    }
+    false
+}
+
+fn validate_and_write_synced_recipe(path: &Path, content: &str) -> bool {
+    if toml::from_str::<Recipe>(content).is_err() {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    fs::write(path, content).is_ok()
+}
+
 pub fn sync_native_recipes_from_github(recipes_dir: &Path, verbose: bool) -> usize {
     let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -512,6 +541,20 @@ pub fn sync_native_recipes_from_github(recipes_dir: &Path, verbose: bool) -> usi
             if !fname.ends_with(".toml") || fname.contains('/') || fname.contains("..") {
                 continue;
             }
+            let entry_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let dest_path = dest_dir.join(fname);
+            if entry_type == "symlink" {
+                if cleanup_broken_recipe_stub(&dest_path) && verbose {
+                    println!(
+                        "  \x1b[90m↳ Cleaned broken recipe stub: recipes/rpm/{}/{}\x1b[0m",
+                        sub, fname
+                    );
+                }
+                continue;
+            }
+            if entry_type != "file" {
+                continue;
+            }
             let Some(dl_url) = entry.get("download_url").and_then(|v| v.as_str()) else {
                 continue;
             };
@@ -528,7 +571,7 @@ pub fn sync_native_recipes_from_github(recipes_dir: &Path, verbose: bool) -> usi
             let Ok(content) = file_resp.text() else {
                 continue;
             };
-            if fs::write(dest_dir.join(fname), content).is_ok() {
+            if validate_and_write_synced_recipe(&dest_path, &content) {
                 synced += 1;
                 if verbose {
                     println!(
@@ -909,5 +952,46 @@ mod tests {
 
         write_install_method_to(&marker, InstallMethod::Binary).unwrap();
         assert_eq!(read_install_method_from(&marker), InstallMethod::Binary);
+    }
+
+    #[test]
+    fn test_recipe_sync_skips_symlinks_heals_broken_stubs_and_validates_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_toml = r#"
+name = "Chromium Snapshot"
+aliases = ["chromium-snapshot", "chrome-snapshot"]
+bundle_name = "Chromium Snapshot.app"
+
+[source]
+type = "chromium_snapshot"
+channel = "auto"
+
+[livecheck]
+strategy = "raw_url"
+url = "https://example.com/LAST_CHANGE"
+"#;
+
+        // 1. Broken 1-line stub file (like v0.6.2 wrote from GitHub symlink download_url) is cleaned up
+        let broken_stub = tmp.path().join("chrome-snapshot.toml");
+        fs::write(&broken_stub, "chromium-snapshot.toml\n").unwrap();
+        assert!(cleanup_broken_recipe_stub(&broken_stub));
+        assert!(!broken_stub.exists());
+
+        // 2. Valid TOML recipe file is untouched by stub cleanup
+        let real_recipe = tmp.path().join("chromium-snapshot.toml");
+        assert!(validate_and_write_synced_recipe(&real_recipe, valid_toml));
+        assert!(!cleanup_broken_recipe_stub(&real_recipe));
+        assert!(real_recipe.exists());
+
+        // 3. Real OS symlink is left untouched by stub cleanup
+        let os_symlink = tmp.path().join("chrome-alias.toml");
+        std::os::unix::fs::symlink("chromium-snapshot.toml", &os_symlink).unwrap();
+        assert!(!cleanup_broken_recipe_stub(&os_symlink));
+        assert!(fs::symlink_metadata(&os_symlink).unwrap().file_type().is_symlink());
+
+        // 4. Invalid TOML (e.g. symlink target text) is rejected without writing
+        let rejected = tmp.path().join("bad.toml");
+        assert!(!validate_and_write_synced_recipe(&rejected, "chromium-snapshot.toml"));
+        assert!(!rejected.exists());
     }
 }

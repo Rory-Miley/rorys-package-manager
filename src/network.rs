@@ -997,7 +997,26 @@ pub fn fetch_homebrew_cask_info(cask: &str) -> Result<HomebrewCaskInfo, String> 
     }
 }
 
-fn fetch_raw_github_url(client: &reqwest::blocking::Client, url: &str) -> Result<Option<String>, String> {
+fn parse_github_raw_symlink_target(body: &str) -> Option<&str> {
+    let trimmed = body.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('=')
+        || !trimmed.ends_with(".toml")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn fetch_raw_github_url_once(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<Option<String>, String> {
     let response = client
         .get(url)
         .header("User-Agent", "rorys-package-manager-cli")
@@ -1012,6 +1031,28 @@ fn fetch_raw_github_url(client: &reqwest::blocking::Client, url: &str) -> Result
     }
 
     let body = response.text().map_err(|e| e.to_string())?;
+    Ok(Some(body))
+}
+
+fn fetch_raw_github_url(client: &reqwest::blocking::Client, url: &str) -> Result<Option<String>, String> {
+    let Some(body) = fetch_raw_github_url_once(client, url)? else {
+        return Ok(None);
+    };
+
+    if let Some(target_file) = parse_github_raw_symlink_target(&body) {
+        if let Some((parent, _)) = url.rsplit_once('/') {
+            let resolved = format!("{}/{}", parent, target_file);
+            let Some(target_body) = fetch_raw_github_url_once(client, &resolved)? else {
+                return Ok(None);
+            };
+            if parse_github_raw_symlink_target(&target_body).is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(target_body));
+        }
+        return Ok(None);
+    }
+
     Ok(Some(body))
 }
 
@@ -1229,6 +1270,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_github_raw_symlink_target() {
+        assert_eq!(
+            parse_github_raw_symlink_target("chromium-snapshot.toml"),
+            Some("chromium-snapshot.toml")
+        );
+        assert_eq!(
+            parse_github_raw_symlink_target("chromium.toml\n"),
+            Some("chromium.toml")
+        );
+        assert!(parse_github_raw_symlink_target(
+            "name = \"Chromium\"\n[source]\ntype = \"github_release\""
+        )
+        .is_none());
+        assert!(parse_github_raw_symlink_target("../evil.toml").is_none());
+        assert!(parse_github_raw_symlink_target("sub/file.toml").is_none());
+        assert!(parse_github_raw_symlink_target("").is_none());
     }
 }
 

@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.6.3] - 2026-12-08
+
+### Fixed
+- **GitHub Recipe Symlink Handling & Auto-Heal (`src/self_update.rs`, `src/network.rs`)**:
+  - Fixed `rpm self-update` recipe syncing (`sync_native_recipes_from_github`) so it only downloads `"type": "file"` entries from the GitHub Contents API, validates every recipe parses as valid TOML before writing to disk, and automatically cleans up any corrupted 1-line symlink stub files (`chrome.toml`, `chrome-snapshot.toml`, `libwolf.toml`, `qbt.toml`) left behind by `v0.6.2`.
+  - Updated on-demand native recipe fetching (`fetch_raw_github_url`) to detect and follow 1-line `.toml` GitHub raw symlink targets so alias lookups like `rpm install chrome` or `rpm install qbt` resolve cleanly even when local recipes are absent.
+
+---
+
 ## [0.6.2] - 2026-12-08
 
 ### Added
