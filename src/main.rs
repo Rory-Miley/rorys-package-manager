@@ -9,6 +9,7 @@ mod network;
 pub mod paths;
 pub mod progress;
 mod recipe;
+mod self_update;
 pub mod tool_installer;
 mod version;
 

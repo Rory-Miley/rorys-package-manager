@@ -12,6 +12,7 @@ use crate::migrate;
 use crate::network;
 use crate::paths;
 use crate::recipe::{self, PackageType};
+use crate::self_update;
 use crate::tool_installer;
 use crate::version::{self, VersionComparison};
 use std::io::Write;
@@ -247,6 +248,23 @@ pub fn run(args: &[String]) -> i32 {
                 .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
             cmd_list(is_verbose)
         }
+        "self-update" | "selfupdate" => {
+            let is_verbose = args
+                .iter()
+                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            self_update::cmd_self_update(is_verbose)
+        }
+        "self" if args.get(2).map(String::as_str) == Some("update") => {
+            let is_verbose = args
+                .iter()
+                .skip(3)
+                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            self_update::cmd_self_update(is_verbose)
+        }
+        "version" | "--version" | "-v" | "-V" => {
+            println!("rpm [{}]", env!("CARGO_PKG_VERSION"));
+            0
+        }
         "help" | "--help" | "-h" => {
             print_help();
             0
@@ -306,6 +324,8 @@ fn print_help() {
                          View or set default download verification track for Homebrew casks
   migrate [homebrew] [--apps | --tools] [--dry-run] [-v] [--upstream | --verified]
                          Interactively adopt Homebrew GUI apps and/or CLI tools into rpm
+  self-update [-v]       Update rpm itself from GitHub Releases and sync native recipes
+  version, -v, --version Show the installed rpm version
   help                   Show this message
 
 \x1b[1mAvailable Recipes:\x1b[0m
@@ -1730,6 +1750,8 @@ fn cmd_update(verbose: bool) -> i32 {
         );
     }
 
+    self_update::maybe_print_update_banner(verbose);
+
     if had_errors { 1 } else { 0 }
 }
 
@@ -2255,5 +2277,13 @@ cask = "vlc"
         assert_eq!(parsed_direct.origin.as_deref(), Some("homebrew"));
         assert_eq!(parsed_direct.track.as_deref(), Some("upstream"));
         assert_eq!(parsed_direct.cli_binaries, bins);
+    }
+
+    #[test]
+    fn test_version_command_flags() {
+        for flag in ["-v", "--version", "-V", "version"] {
+            let args = vec!["rpm".to_string(), flag.to_string()];
+            assert_eq!(run(&args), 0);
+        }
     }
 }

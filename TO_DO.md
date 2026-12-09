@@ -31,12 +31,6 @@ This file tracks planned features, enhancements, and roadmap items for `rpm`. Wo
   - Publish pre-compiled Apple Silicon (`arm64` / `aarch64-apple-darwin`) release tarballs (`rpm-arm64-macos.tar.gz`) and `.sha256` checksums on GitHub Releases (`MACOSX_DEPLOYMENT_TARGET=12.0`, supporting macOS 12.0 Monterey and newer across M1/M2/M3/M4+ chips with modern `LC_DYLD_CHAINED_FIXUPS` Mach-O headers).
   - Optionally automate release builds on tag push via GitHub Actions so `install.sh` Option 1 and `rpm self-update` always have an up-to-date binary ready.
 
-- [ ] **Native Self-Update (`rpm self-update`)**
-  - Query GitHub Releases upstream for new `rpm` binary versions (`rpm-arm64-macos.tar.gz` + `.sha256`).
-  - Download binary, verify SHA-256 digest, and atomically replace the active executable at `/opt/rpm/bin/rpm`.
-  - Sync native recipes (`recipes/rpm/`) alongside binary update.
-  - Display pip/brew-style banner during `rpm update` when a newer version of `rpm` itself is detected upstream.
-
 ---
 
 ## Future Ideas & Explorations

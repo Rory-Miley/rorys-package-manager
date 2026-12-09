@@ -91,6 +91,17 @@ pub fn config_file_path() -> PathBuf {
     }
 }
 
+/// Path to the install method marker (`binary` or `source`) written by `install.sh` / `self-update`.
+/// - Dev mode: `<repo>/local/install_method`
+/// - Installed mode: `~/.rpm/install_method`
+pub fn install_method_path() -> PathBuf {
+    if is_dev_mode() {
+        dev_root().join("local").join("install_method")
+    } else {
+        user_home_dir().join(".rpm").join("install_method")
+    }
+}
+
 /// Directory where download archives and payloads are staged.
 /// - Dev mode: `<repo>/local/staging`
 /// - Installed mode: `~/Library/Caches/rpm/staging` (macOS purgeable cache)

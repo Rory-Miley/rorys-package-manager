@@ -83,13 +83,15 @@ cargo run -- <command>
 | Command | Description |
 |---|---|
 | `rpm install [--app \| --tool] [--no-quarantine] <pkg>...` | Install one or more GUI apps or CLI tools by name, alias, or Homebrew token (`-c` for clean download, `--verified` or `--upstream` for Homebrew cask track override, `--no-quarantine` to strip Apple quarantine on Homebrew packages) |
-| `rpm update [-v]` | Check installed apps and tools against upstream releases and refresh the update cache |
+| `rpm update [-v]` | Check installed apps and tools against upstream releases, refresh the update cache, and notify if a newer `rpm` release is available |
 | `rpm upgrade [-v] [-c] [--no-quarantine]` | Download, verify SHA-256, and install pending updates for managed apps and tools |
 | `rpm list [-v]` | List locally installed apps, CLI tools, and dependencies (`-v` for target paths, dependency edges, descriptions, and recipe origins) |
 | `rpm uninstall [--app \| --tool] <pkg>` | Safely remove a managed app from `/Applications` or a CLI tool from `/opt/rpm/` (auto-removes orphaned dependencies) |
 | `rpm cleanup [pkg] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
 | `rpm homebrew [-default \| -upstream \| -request]` | View or set the default verification track for Homebrew casks |
 | `rpm migrate [homebrew] [--apps \| --tools] [--dry-run] [-v]` | Interactively adopt existing Homebrew GUI apps (including suites) and/or CLI tools into `rpm` |
+| `rpm self-update [-v]` | Download, verify SHA-256, and atomically update `rpm` from GitHub Releases (Apple Silicon) and sync native recipes |
+| `rpm -v` / `rpm --version` | Show the installed `rpm` version |
 | `rpm help` | Show CLI usage and available local recipes |
 
 ### Common Examples
@@ -113,10 +115,12 @@ rpm install some-app --no-quarantine
 rpm update
 rpm upgrade
 
-# Inspect installed packages, migrate from Homebrew, and clean cached installers
+# Inspect installed packages, migrate from Homebrew, update rpm, and clean cached installers
 rpm list -v
 rpm migrate
 rpm migrate --tools --dry-run
+rpm self-update
+rpm --version
 rpm cleanup
 ```
 

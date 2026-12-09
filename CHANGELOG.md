@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.6.2] - 2026-12-08
+
+### Added
+- **Native Self-Update (`rpm self-update [-v]`)**:
+  - Added `src/self_update.rs` to check GitHub Releases (`releases/latest`) for newer `rpm` versions, stream-download `rpm-arm64-macos.tar.gz` with single-pass SHA-256 verification against `.sha256`, strip quarantine, smoke-test `--version`, atomically replace `/opt/rpm/bin/rpm` with automatic rollback (and `sudo` fallback on `PermissionDenied`), and sync native `recipes/rpm/` from GitHub.
+  - Added platform and source-build awareness via `~/.rpm/install_method` (recorded by `install.sh`): on Intel (`x86_64`), macOS `< 12`, or Dev Mode, instructs the user to pull the latest version from GitHub and re-run `./install.sh`; on Apple Silicon source installs, notes the source build and offers an interactive switch to the pre-compiled release binary.
+  - Supports `rpm self-update`, `rpm selfupdate`, and `rpm self update` invocations.
+- **Version Flag & `rpm update` Release Banner (`src/cli.rs`)**:
+  - Added `rpm -v`, `rpm --version`, `rpm -V`, and `rpm version` printing `rpm [<version>]`.
+  - Added `self-update` and `version, -v, --version` to `rpm help`.
+  - Wired a best-effort upstream release check into `rpm update` that displays a pip-style update notice pointing to `rpm self-update` (or `./install.sh` for source/Intel installs) when a newer version of `rpm` is available.
+
+---
+
 ## [0.6.1] - 2026-12-08
 
 ### Fixed & Added

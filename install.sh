@@ -247,6 +247,7 @@ mkdir -p "$USER_RECIPES_DIR/rpm"
 if [ -n "$RECIPES_SRC" ] && [ -d "$RECIPES_SRC" ]; then
     cp -R "$RECIPES_SRC/." "$USER_RECIPES_DIR/rpm/"
 fi
+printf "%s\n" "$INSTALL_MODE" > "$USER_RPM_DIR/install_method"
 
 # Ensure user owns ~/.rpm and download cache
 chown -R "$REAL_USER" "$USER_RPM_DIR" 2>/dev/null || run_sudo chown -R "$REAL_USER" "$USER_RPM_DIR"
