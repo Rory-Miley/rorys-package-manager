@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.9.2] - 2026-12-10
+
+### Fixed
+- **Dynamic Homebrew Prefix & `brew shellenv` Shell Config Audit (`src/migrate.rs`)**: Widened `scan_shell_configs_for_homebrew_refs` to detect dynamic Homebrew prefix lookups (`$(brew --prefix)`, `` `brew --prefix` ``, fish `(brew --prefix)`, `$HOMEBREW_PREFIX`, `${HOMEBREW_PREFIX}`, `$HOMEBREW_CELLAR`, `${HOMEBREW_CELLAR}`) in addition to literal prefix paths, and added `scan_shell_configs_for_brew_shellenv` to display a read-only `Shell Environment Note` when active `brew shellenv` lines exist in shell configs.
+
 ## [0.9.1] - 2026-12-10
 
 ### Changed

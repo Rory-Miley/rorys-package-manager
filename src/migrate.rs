@@ -2309,11 +2309,20 @@ pub fn carryover_homebrew_configs(
     Ok(copied)
 }
 
+fn line_references_homebrew_prefix(lower_line: &str, lower_prefix: &str) -> bool {
+    lower_line.contains(lower_prefix)
+        || lower_line.contains("brew --prefix")
+        || lower_line.contains("$homebrew_prefix")
+        || lower_line.contains("${homebrew_prefix}")
+        || lower_line.contains("$homebrew_cellar")
+        || lower_line.contains("${homebrew_cellar}")
+}
+
 fn line_mentions_tool_path(line: &str, prefix_str: &str, tool: &str) -> bool {
     let lower_line = line.to_ascii_lowercase();
     let lower_prefix = prefix_str.to_ascii_lowercase();
     let lower_tool = tool.to_ascii_lowercase();
-    if !lower_line.contains(&lower_prefix) {
+    if !line_references_homebrew_prefix(&lower_line, &lower_prefix) {
         return false;
     }
     let bytes = lower_line.as_bytes();
@@ -2335,7 +2344,8 @@ fn line_mentions_tool_path(line: &str, prefix_str: &str, tool: &str) -> bool {
     false
 }
 
-/// Scans shell rc/profile files for active lines referencing `<homebrew_prefix>` paths of migrated tools.
+/// Scans shell rc/profile files for active lines referencing `<homebrew_prefix>` paths
+/// or dynamic Homebrew prefix lookups (`$(brew --prefix)`, `$HOMEBREW_PREFIX`, etc.) of migrated tools.
 pub fn scan_shell_configs_for_homebrew_refs(
     config_paths: &[PathBuf],
     migrated_tools: &[String],
@@ -2362,6 +2372,31 @@ pub fn scan_shell_configs_for_homebrew_refs(
                     });
                     break;
                 }
+            }
+        }
+    }
+    matches
+}
+
+/// Scans shell rc/profile files for active lines invoking `brew shellenv`.
+pub fn scan_shell_configs_for_brew_shellenv(config_paths: &[PathBuf]) -> Vec<ShellConfigMatch> {
+    let mut matches = Vec::new();
+    for path in config_paths {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.to_ascii_lowercase().contains("brew shellenv") {
+                matches.push(ShellConfigMatch {
+                    file: path.clone(),
+                    line_number: idx + 1,
+                    line: trimmed.to_string(),
+                    tool: "brew shellenv".to_string(),
+                });
             }
         }
     }
@@ -2734,12 +2769,18 @@ fn run_homebrew_formula_migration_inner(
             }
             ready_count += 1;
         }
+        let shell_paths = default_shell_config_paths();
         let shell_hits = scan_shell_configs_for_homebrew_refs(
-            &default_shell_config_paths(),
+            &shell_paths,
             &selected_names,
             &homebrew_prefix,
         );
-        print_shell_audit_notices(&shell_hits, &homebrew_prefix, &rpm_prefix);
+        let shellenv_hits = if selected_names.is_empty() {
+            Vec::new()
+        } else {
+            scan_shell_configs_for_brew_shellenv(&shell_paths)
+        };
+        print_shell_audit_notices(&shell_hits, &shellenv_hits, &homebrew_prefix, &rpm_prefix);
         println!(
             "\n\x1b[1;34m==>\x1b[0m Dry run complete: {} CLI tool(s) ready to migrate, {} error(s).",
             ready_count,
@@ -2995,12 +3036,18 @@ fn run_homebrew_formula_migration_inner(
         }
     }
 
+    let shell_paths = default_shell_config_paths();
     let shell_hits = scan_shell_configs_for_homebrew_refs(
-        &default_shell_config_paths(),
+        &shell_paths,
         &verified_names,
         &homebrew_prefix,
     );
-    print_shell_audit_notices(&shell_hits, &homebrew_prefix, &rpm_prefix);
+    let shellenv_hits = if verified_names.is_empty() {
+        Vec::new()
+    } else {
+        scan_shell_configs_for_brew_shellenv(&shell_paths)
+    };
+    print_shell_audit_notices(&shell_hits, &shellenv_hits, &homebrew_prefix, &rpm_prefix);
 
     println!(
         "\n\x1b[1;34m==>\x1b[0m \x1b[32mMigrated {} CLI tool(s)\x1b[0m ({} error(s)). Run \x1b[1m{} list\x1b[0m to inspect.",
@@ -3014,29 +3061,48 @@ fn run_homebrew_formula_migration_inner(
 
 fn print_shell_audit_notices(
     hits: &[ShellConfigMatch],
+    shellenv_hits: &[ShellConfigMatch],
     homebrew_prefix: &Path,
     rpm_prefix: &Path,
 ) {
-    if hits.is_empty() {
-        return;
-    }
-    println!(
-        "\n\x1b[33mShell Config Audit:\x1b[0m Found references to {} for migrated tool(s):",
-        homebrew_prefix.display()
-    );
-    for h in hits {
+    if !hits.is_empty() {
         println!(
-            "  • {}:{} [{}] -> {}",
-            h.file.display(),
-            h.line_number,
-            h.tool,
-            h.line
+            "\n\x1b[33mShell Config Audit:\x1b[0m Found Homebrew references for migrated tool(s):"
+        );
+        for h in hits {
+            println!(
+                "  • {}:{} [{}] -> {}",
+                h.file.display(),
+                h.line_number,
+                h.tool,
+                h.line
+            );
+        }
+        println!(
+            "  \x1b[90mReplace Homebrew prefix references (e.g. {}, $(brew --prefix), $HOMEBREW_PREFIX) with {} if needed.\x1b[0m",
+            homebrew_prefix.display(),
+            rpm_prefix.display()
         );
     }
-    println!(
-        "  \x1b[90mUpdate these path references to use {} if needed.\x1b[0m",
-        rpm_prefix.display()
-    );
+
+    if !shellenv_hits.is_empty() {
+        println!(
+            "\n\x1b[33mShell Environment Note:\x1b[0m Found Homebrew shellenv setup:"
+        );
+        for h in shellenv_hits {
+            println!(
+                "  • {}:{} -> {}",
+                h.file.display(),
+                h.line_number,
+                h.line
+            );
+        }
+        println!(
+            "  \x1b[90mrpm registers {}/bin via /etc/paths.d/rpm; remove or guard brew shellenv if uninstalling Homebrew, or prepend {}/bin to PATH to prioritize rpm tools.\x1b[0m",
+            rpm_prefix.display(),
+            rpm_prefix.display()
+        );
+    }
 }
 
 /// Top-level `rpm migrate [homebrew]` dispatcher supporting `--apps`, `--tools`, both, or interactive scope selection.
@@ -3770,6 +3836,84 @@ strategy = "github_latest_release"
         assert_eq!(hits[0].file, zshrc);
         assert_eq!(hits[0].line_number, 2);
         assert_eq!(hits[0].tool, "zsh-autosuggestions");
+    }
+
+    #[test]
+    fn test_scan_shell_configs_dynamic_homebrew_prefix_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zshrc = tmp.path().join(".zshrc");
+        let fish = tmp.path().join("config.fish");
+        fs::write(
+            &zshrc,
+            "# source $(brew --prefix)/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n\
+             source $(brew --prefix)/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n\
+             source $(brew --prefix zsh-autosuggestions)/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n\
+             source `brew --prefix`/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n\
+             source \"$HOMEBREW_PREFIX/share/zsh-autosuggestions/zsh-autosuggestions.zsh\"\n\
+             source \"${HOMEBREW_PREFIX}/share/zsh-autosuggestions/zsh-autosuggestions.zsh\"\n\
+             export PATH=\"$HOMEBREW_CELLAR/gh/2.0/bin:$PATH\"\n\
+             source /opt/rpm/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n\
+             source $(brew --prefix)/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh\n",
+        )
+        .unwrap();
+        fs::write(
+            &fish,
+            "source (brew --prefix)/share/zsh-autosuggestions/zsh-autosuggestions.zsh\n",
+        )
+        .unwrap();
+
+        let hits = scan_shell_configs_for_homebrew_refs(
+            &[zshrc.clone(), fish.clone()],
+            &["zsh-autosuggestions".to_string(), "gh".to_string()],
+            Path::new("/opt/homebrew"),
+        );
+
+        assert_eq!(hits.len(), 7);
+        assert_eq!(hits[0].file, zshrc);
+        assert_eq!(hits[0].line_number, 2);
+        assert_eq!(hits[0].tool, "zsh-autosuggestions");
+        assert_eq!(hits[1].line_number, 3);
+        assert_eq!(hits[2].line_number, 4);
+        assert_eq!(hits[3].line_number, 5);
+        assert_eq!(hits[4].line_number, 6);
+        assert_eq!(hits[5].line_number, 7);
+        assert_eq!(hits[5].tool, "gh");
+        assert_eq!(hits[6].file, fish);
+        assert_eq!(hits[6].line_number, 1);
+        assert_eq!(hits[6].tool, "zsh-autosuggestions");
+    }
+
+    #[test]
+    fn test_scan_shell_configs_for_brew_shellenv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zprofile = tmp.path().join(".zprofile");
+        let fish = tmp.path().join("config.fish");
+        fs::write(
+            &zprofile,
+            "# eval \"$(/opt/homebrew/bin/brew shellenv)\"\n\
+             eval \"$(/opt/homebrew/bin/brew shellenv)\"\n\
+             export PATH=\"/opt/rpm/bin:$PATH\"\n",
+        )
+        .unwrap();
+        fs::write(
+            &fish,
+            "/opt/homebrew/bin/brew shellenv | source\n",
+        )
+        .unwrap();
+
+        let hits = scan_shell_configs_for_brew_shellenv(&[
+            zprofile.clone(),
+            fish.clone(),
+            tmp.path().join("missing.rc"),
+        ]);
+
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].file, zprofile);
+        assert_eq!(hits[0].line_number, 2);
+        assert_eq!(hits[0].tool, "brew shellenv");
+        assert_eq!(hits[1].file, fish);
+        assert_eq!(hits[1].line_number, 1);
+        assert_eq!(hits[1].tool, "brew shellenv");
     }
 
     #[test]
