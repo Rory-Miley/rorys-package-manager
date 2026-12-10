@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.7.1] - 2026-12-10
+
+### Changed
+- **Grouped `rpm list` Output (`src/cli.rs`)**: Partitioned `rpm list` and `rpm list -v` entries into distinct `# Apps`, `# Tools`, and `# Dependencies` section headers (with item counts and empty sections omitted), replacing the inline `(dependency)` suffix on tool dependencies.
+
+### Added
+- **Section Grouping Tests (`src/cli.rs`)**: Added unit test `test_partition_and_format_list_sections` covering `# Apps`, `# Tools`, `# Dependencies` partitioning, compact rendering without `(dependency)`, and empty-section omission.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

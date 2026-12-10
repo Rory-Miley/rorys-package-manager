@@ -429,6 +429,66 @@ fn print_recipe_entry(
     }
 }
 
+struct InstalledListItem<'a> {
+    recipe: &'a recipe::Recipe,
+    local_ver: String,
+    managed: bool,
+    entry: Option<&'a CachedApp>,
+}
+
+fn format_list_section_header(title: &str, count: usize) -> String {
+    format!("\x1b[1;36m# {}\x1b[0m \x1b[90m({})\x1b[0m", title, count)
+}
+
+fn partition_installed_list<'a>(
+    items: Vec<InstalledListItem<'a>>,
+) -> Vec<(&'static str, Vec<InstalledListItem<'a>>)> {
+    let mut apps = Vec::new();
+    let mut tools = Vec::new();
+    let mut dependencies = Vec::new();
+
+    for item in items {
+        if !item.recipe.is_tool() {
+            apps.push(item);
+        } else if item
+            .entry
+            .map(|e| !e.installed_on_request)
+            .unwrap_or(false)
+        {
+            dependencies.push(item);
+        } else {
+            tools.push(item);
+        }
+    }
+
+    [("Apps", apps), ("Tools", tools), ("Dependencies", dependencies)]
+        .into_iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect()
+}
+
+fn format_compact_list_output(
+    sections: &[(&'static str, Vec<InstalledListItem<'_>>)],
+    total_count: usize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "\x1b[1;34m==>\x1b[0m \x1b[1mInstalled Packages ({}):\x1b[0m",
+        total_count
+    ));
+    for (title, entries) in sections {
+        lines.push(String::new());
+        lines.push(format_list_section_header(title, entries.len()));
+        for item in entries {
+            lines.push(format!(
+                "  • \x1b[1m{}\x1b[0m [\x1b[32m{}\x1b[0m]",
+                item.recipe.name, item.local_ver
+            ));
+        }
+    }
+    lines
+}
+
 /// Lists only packages that are currently installed locally.
 fn cmd_list(verbose: bool) -> i32 {
     let recipes = match recipe::load_recipes() {
@@ -440,13 +500,18 @@ fn cmd_list(verbose: bool) -> i32 {
     };
     let current_cache = cache::load_cache_or_empty().unwrap_or_else(|_| UpdateCache::new(vec![]));
 
-    let installed_recipes: Vec<(&recipe::Recipe, String, bool, Option<&CachedApp>)> = recipes
+    let installed_recipes: Vec<InstalledListItem<'_>> = recipes
         .iter()
         .filter_map(|r| {
             local::get_recipe_local_version(r).map(|ver| {
                 let entry = current_cache.find_by_type(&r.name, r.package_type);
                 let managed = entry.map(|e| e.managed).unwrap_or(false);
-                (r, ver, managed, entry)
+                InstalledListItem {
+                    recipe: r,
+                    local_ver: ver,
+                    managed,
+                    entry,
+                }
             })
         })
         .collect();
@@ -460,25 +525,23 @@ fn cmd_list(verbose: bool) -> i32 {
         return 0;
     }
 
-    println!(
-        "\x1b[1;34m==>\x1b[0m \x1b[1mInstalled Packages ({}):\x1b[0m",
-        installed_recipes.len()
-    );
-    for (r, local_ver, managed, entry) in &installed_recipes {
-        if verbose {
-            print_recipe_entry(r, local_ver, *managed, *entry);
-        } else {
-            let dep_note = if r.is_tool()
-                && entry.map(|e| !e.installed_on_request).unwrap_or(false)
-            {
-                " \x1b[90m(dependency)\x1b[0m"
-            } else {
-                ""
-            };
-            println!(
-                "  • \x1b[1m{}\x1b[0m [\x1b[32m{}\x1b[0m]{}",
-                r.name, local_ver, dep_note
-            );
+    let total_count = installed_recipes.len();
+    let sections = partition_installed_list(installed_recipes);
+
+    if verbose {
+        println!(
+            "\x1b[1;34m==>\x1b[0m \x1b[1mInstalled Packages ({}):\x1b[0m",
+            total_count
+        );
+        for (title, entries) in &sections {
+            println!("\n{}", format_list_section_header(title, entries.len()));
+            for item in entries {
+                print_recipe_entry(item.recipe, &item.local_ver, item.managed, item.entry);
+            }
+        }
+    } else {
+        for line in format_compact_list_output(&sections, total_count) {
+            println!("{}", line);
         }
     }
     0
@@ -2462,5 +2525,142 @@ cask = "vlc"
         let narrow = format_update_columns(&cards, 60);
         assert_eq!(narrow.len(), 8);
         assert!(narrow[0].contains("qBittorrent") && !narrow[0].contains("Ghostty"));
+    }
+
+    #[test]
+    fn test_partition_and_format_list_sections() {
+        let app_rec: recipe::Recipe = toml::from_str(
+            r#"
+name = "Ghostty"
+package_type = "app"
+bundle_name = "Ghostty.app"
+[source]
+type = "homebrew_cask"
+cask = "ghostty"
+[livecheck]
+strategy = "homebrew_cask"
+cask = "ghostty"
+"#,
+        )
+        .unwrap();
+        let cmake_rec: recipe::Recipe = toml::from_str(
+            r#"
+name = "cmake"
+package_type = "tool"
+[source]
+type = "homebrew_formula"
+formula = "cmake"
+[livecheck]
+strategy = "homebrew_formula"
+formula = "cmake"
+"#,
+        )
+        .unwrap();
+        let git_rec: recipe::Recipe = toml::from_str(
+            r#"
+name = "git"
+package_type = "tool"
+[source]
+type = "homebrew_formula"
+formula = "git"
+[livecheck]
+strategy = "homebrew_formula"
+formula = "git"
+"#,
+        )
+        .unwrap();
+        let dep_rec: recipe::Recipe = toml::from_str(
+            r#"
+name = "openssl@4"
+package_type = "tool"
+[source]
+type = "homebrew_formula"
+formula = "openssl@4"
+[livecheck]
+strategy = "homebrew_formula"
+formula = "openssl@4"
+"#,
+        )
+        .unwrap();
+
+        let cmake_entry = CachedApp {
+            name: "cmake".to_string(),
+            package_type: PackageType::Tool,
+            installed_on_request: true,
+            ..CachedApp::default()
+        };
+        let dep_entry = CachedApp {
+            name: "openssl@4".to_string(),
+            package_type: PackageType::Tool,
+            installed_on_request: false,
+            ..CachedApp::default()
+        };
+
+        let items = vec![
+            InstalledListItem {
+                recipe: &app_rec,
+                local_ver: "1.4.0".to_string(),
+                managed: true,
+                entry: None,
+            },
+            InstalledListItem {
+                recipe: &cmake_rec,
+                local_ver: "4.5.1".to_string(),
+                managed: true,
+                entry: Some(&cmake_entry),
+            },
+            InstalledListItem {
+                recipe: &git_rec,
+                local_ver: "2.56.1".to_string(),
+                managed: true,
+                entry: None,
+            },
+            InstalledListItem {
+                recipe: &dep_rec,
+                local_ver: "4.0.0".to_string(),
+                managed: true,
+                entry: Some(&dep_entry),
+            },
+        ];
+
+        let sections = partition_installed_list(items);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0].0, "Apps");
+        assert_eq!(sections[0].1[0].recipe.name, "Ghostty");
+        assert_eq!(sections[1].0, "Tools");
+        assert_eq!(
+            sections[1]
+                .1
+                .iter()
+                .map(|i| i.recipe.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cmake", "git"]
+        );
+        assert_eq!(sections[2].0, "Dependencies");
+        assert_eq!(sections[2].1[0].recipe.name, "openssl@4");
+
+        let rendered = format_compact_list_output(&sections, 4).join("\n");
+        assert!(rendered.contains("Installed Packages (4):"));
+        assert!(rendered.contains("# Apps"));
+        assert!(rendered.contains("(1)"));
+        assert!(rendered.contains("# Tools"));
+        assert!(rendered.contains("(2)"));
+        assert!(rendered.contains("# Dependencies"));
+        assert!(rendered.contains("Ghostty") && rendered.contains("["));
+        assert!(rendered.contains("1.4.0"));
+        assert!(rendered.contains("cmake") && rendered.contains("4.5.1"));
+        assert!(rendered.contains("git") && rendered.contains("2.56.1"));
+        assert!(rendered.contains("openssl@4") && rendered.contains("4.0.0"));
+        assert!(!rendered.contains("(dependency)"));
+
+        // Empty-section omission: only Apps present -> Tools and Dependencies omitted
+        let apps_only = partition_installed_list(vec![InstalledListItem {
+            recipe: &app_rec,
+            local_ver: "1.4.0".to_string(),
+            managed: true,
+            entry: None,
+        }]);
+        assert_eq!(apps_only.len(), 1);
+        assert_eq!(apps_only[0].0, "Apps");
     }
 }
