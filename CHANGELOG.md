@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.9.1] - 2026-12-10
+
+### Changed
+- **2-Column Name-Only Compact `rpm list` (`src/cli.rs`)**: Rendered each category section (`# Apps`, `# Tools`, `# Fonts`, `# Dependencies`) in a responsive 2-column column-major layout showing package names only (falling back automatically to 1 column on narrow terminals), while keeping versions, target paths, dependency edges, descriptions, and recipe origins under `rpm list -v`.
+
 ## [0.9.0] - 2026-12-10
 
 ### Added

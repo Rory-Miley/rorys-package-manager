@@ -85,7 +85,7 @@ cargo run -- <command>
 | `rpm install [--app \| --tool \| --font] [--no-quarantine] <pkg>...` | Install one or more GUI apps, CLI tools, or fonts by name, alias, or Homebrew token (`-c` for clean download, `--verified` or `--upstream` for Homebrew cask track override, `--no-quarantine` to strip Apple quarantine on Homebrew packages) |
 | `rpm update [-v]` | Check installed apps, tools, and fonts against upstream releases, refresh the update cache, and notify if a newer `rpm` release is available |
 | `rpm upgrade [-v] [-c] [--no-quarantine]` | Download (up to 3 concurrently), verify SHA-256, and install pending updates for managed apps, tools, and fonts |
-| `rpm list [-v]` | List locally installed packages grouped under `# Apps`, `# Tools`, `# Fonts`, and `# Dependencies` (`-v` for target paths, dependency edges, descriptions, and recipe origins) |
+| `rpm list [-v]` | List locally installed packages in 2 columns per category (`# Apps`, `# Tools`, `# Fonts`, `# Dependencies`) showing names only by default (`-v` for versions, target paths, dependency edges, descriptions, and recipe origins) |
 | `rpm uninstall [--app \| --tool \| --font] <pkg>` | Safely remove a managed app from `/Applications`, a CLI tool from `/opt/rpm/`, or a font from `~/Library/Fonts` (auto-removes orphaned dependencies) |
 | `rpm cleanup [pkg] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
 | `rpm homebrew [-default \| -upstream \| -request]` | View or set the default verification track for Homebrew casks |

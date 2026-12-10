@@ -346,7 +346,7 @@ fn print_help() {
   uninstall [--app | --tool | --font] <package>
                          Safely remove a managed app, CLI tool, or font (auto-cleans unused deps)
   cleanup [pkg] [-v]     Remove cached downloads from staging (or for a specific package)
-  list [-v]              List installed packages and their versions (use -v or -verbose for details)
+  list [-v]              List installed packages by category (use -v for versions and details)
   homebrew [-default | -upstream | -request]
                          View or set default download verification track for Homebrew casks
   migrate [homebrew] [--apps | --tools | --fonts | --all] [--dry-run] [-v] [--upstream | --verified]
@@ -510,7 +510,12 @@ fn partition_installed_list<'a>(
 fn format_compact_list_output(
     sections: &[(&'static str, Vec<InstalledListItem<'_>>)],
     total_count: usize,
+    term_width: usize,
 ) -> Vec<String> {
+    const MARGIN: usize = 2;
+    const COL_GAP: usize = 4;
+    const MIN_COL_WIDTH: usize = 24;
+
     let mut lines = Vec::new();
     lines.push(format!(
         "\x1b[1;34m==>\x1b[0m \x1b[1mInstalled Packages ({}):\x1b[0m",
@@ -519,11 +524,47 @@ fn format_compact_list_output(
     for (title, entries) in sections {
         lines.push(String::new());
         lines.push(format_list_section_header(title, entries.len()));
-        for item in entries {
-            lines.push(format!(
-                "  • \x1b[1m{}\x1b[0m [\x1b[32m{}\x1b[0m]",
-                item.recipe.name, item.local_ver
-            ));
+
+        let cells: Vec<String> = entries
+            .iter()
+            .map(|item| format!("• \x1b[1m{}\x1b[0m", item.recipe.name))
+            .collect();
+
+        if cells.len() >= 2 {
+            let rows = cells.len().div_ceil(2);
+            let max_left = cells[..rows]
+                .iter()
+                .map(|c| progress::visible_width(c))
+                .max()
+                .unwrap_or(0);
+            let max_right = cells[rows..]
+                .iter()
+                .map(|c| progress::visible_width(c))
+                .max()
+                .unwrap_or(0);
+
+            if MARGIN + max_left + COL_GAP + max_right <= term_width {
+                let col_width =
+                    if MARGIN + max_left.max(MIN_COL_WIDTH) + COL_GAP + max_right <= term_width {
+                        max_left.max(MIN_COL_WIDTH)
+                    } else {
+                        max_left
+                    };
+                for r in 0..rows {
+                    let left = &cells[r];
+                    if let Some(right) = cells.get(r + rows) {
+                        let pad = col_width.saturating_sub(progress::visible_width(left)) + COL_GAP;
+                        lines.push(format!("  {}{}{}", left, " ".repeat(pad), right));
+                    } else {
+                        lines.push(format!("  {}", left));
+                    }
+                }
+                continue;
+            }
+        }
+
+        for cell in cells {
+            lines.push(format!("  {}", cell));
         }
     }
     lines
@@ -580,7 +621,7 @@ fn cmd_list(verbose: bool) -> i32 {
             }
         }
     } else {
-        for line in format_compact_list_output(&sections, total_count) {
+        for line in format_compact_list_output(&sections, total_count, progress::get_terminal_width()) {
             println!("{}", line);
         }
     }
@@ -2863,21 +2904,39 @@ cask = "font-0xproto-nerd-font"
         assert_eq!(sections[3].0, "Dependencies");
         assert_eq!(sections[3].1[0].recipe.name, "openssl@4");
 
-        let rendered = format_compact_list_output(&sections, 5).join("\n");
+        let rendered_lines = format_compact_list_output(&sections, 5, 120);
+        let rendered = rendered_lines.join("\n");
         assert!(rendered.contains("Installed Packages (5):"));
         assert!(rendered.contains("# Apps"));
         assert!(rendered.contains("(1)"));
         assert!(rendered.contains("# Tools"));
         assert!(rendered.contains("(2)"));
         assert!(rendered.contains("# Fonts"));
-        assert!(rendered.contains("0xProto Nerd Font") && rendered.contains("3.5.1"));
+        assert!(rendered.contains("0xProto Nerd Font"));
         assert!(rendered.contains("# Dependencies"));
-        assert!(rendered.contains("Ghostty") && rendered.contains("["));
-        assert!(rendered.contains("1.4.0"));
-        assert!(rendered.contains("cmake") && rendered.contains("4.5.1"));
-        assert!(rendered.contains("git") && rendered.contains("2.56.1"));
-        assert!(rendered.contains("openssl@4") && rendered.contains("4.0.0"));
-        assert!(!rendered.contains("(dependency)"));
+        assert!(rendered.contains("Ghostty"));
+        assert!(rendered.contains("cmake"));
+        assert!(rendered.contains("git"));
+        assert!(rendered.contains("openssl@4"));
+        // Versions and (dependency) must NOT appear in compact rpm list
+        for ver in ["1.4.0", "4.5.1", "2.56.1", "3.5.1", "4.0.0", "(dependency)"] {
+            assert!(!rendered.contains(ver), "unexpected '{}' in compact list", ver);
+        }
+        // Wide terminal places cmake and git side-by-side on the same row under # Tools
+        assert!(
+            rendered_lines
+                .iter()
+                .any(|l| l.contains("cmake") && l.contains("git")),
+            "expected 2-column row containing cmake and git"
+        );
+
+        // Narrow terminal falls back to 1 column (cmake and git on separate lines)
+        let narrow_lines = format_compact_list_output(&sections, 5, 16);
+        assert!(
+            !narrow_lines
+                .iter()
+                .any(|l| l.contains("cmake") && l.contains("git"))
+        );
 
         // Empty-section omission: only Apps present -> Tools, Fonts, and Dependencies omitted
         let apps_only = partition_installed_list(vec![InstalledListItem {
@@ -2888,5 +2947,31 @@ cask = "font-0xproto-nerd-font"
         }]);
         assert_eq!(apps_only.len(), 1);
         assert_eq!(apps_only[0].0, "Apps");
+
+        // Column-major ordering check for 4 items: [Alpha, Bravo, Charlie, Delta] -> (Alpha | Charlie), (Bravo | Delta)
+        let four_recs: Vec<recipe::Recipe> = ["Alpha", "Bravo", "Charlie", "Delta"]
+            .iter()
+            .map(|n| {
+                toml::from_str(&format!(
+                    "name = \"{}\"\npackage_type = \"app\"\nbundle_name = \"{}.app\"\n[source]\ntype = \"homebrew_cask\"\ncask = \"{}\"\n[livecheck]\nstrategy = \"homebrew_cask\"\ncask = \"{}\"\n",
+                    n, n, n.to_lowercase(), n.to_lowercase()
+                ))
+                .unwrap()
+            })
+            .collect();
+        let four_sections = partition_installed_list(
+            four_recs
+                .iter()
+                .map(|r| InstalledListItem {
+                    recipe: r,
+                    local_ver: "1.0.0".to_string(),
+                    managed: true,
+                    entry: None,
+                })
+                .collect(),
+        );
+        let four_lines = format_compact_list_output(&four_sections, 4, 120);
+        assert!(four_lines.iter().any(|l| l.contains("Alpha") && l.contains("Charlie")));
+        assert!(four_lines.iter().any(|l| l.contains("Bravo") && l.contains("Delta")));
     }
 }
