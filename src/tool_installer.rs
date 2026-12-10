@@ -2340,7 +2340,9 @@ pub fn install_extracted_bottle_to_prefix_with_opts(
         Ok(())
     })();
 
-    if let Err(err) = exposed_res {
+    let rollback_install = |backups: Vec<(PathBuf, Option<PathBuf>)>,
+                            backup_root: Option<PathBuf>,
+                            opt_restore: Option<(PathBuf, Option<PathBuf>)>| {
         for (dst, bak_opt) in backups.into_iter().rev() {
             let _ = fs::remove_file(&dst);
             if let Some(bak) = bak_opt {
@@ -2348,13 +2350,81 @@ pub fn install_extracted_bottle_to_prefix_with_opts(
             }
         }
         let _ = fs::remove_dir_all(&install_root_abs);
-        if let Some(ref bak) = backup_root {
+        if let Some(bak) = backup_root {
             let _ = fs::rename(bak, &install_root_abs);
         }
+        if let Some((opt_link_path, prev_opt_target)) = opt_restore {
+            let _ = fs::remove_file(&opt_link_path);
+            if let Some(prev_target) = prev_opt_target {
+                let _ = symlink(&prev_target, &opt_link_path);
+            }
+        }
+    };
+
+    if let Err(err) = exposed_res {
+        rollback_install(backups, backup_root, None);
         return Err(err);
     }
 
-    // Remove per-file and root backups after success
+    let opt_link_path = prefix.join("opt").join(&recipe.name);
+    let prev_opt_target = fs::read_link(&opt_link_path).ok();
+
+    let finalize_res = (|| -> Result<(std::collections::BTreeMap<String, String>, Option<String>), String> {
+        // Pacman-style etc/ config copy (never clobber user edits; skip bash_completion.d)
+        let prev_configs = cache
+            .find_by_type(&recipe.name, PackageType::Tool)
+            .map(|a| &a.config_files);
+        let config_files = copy_etc_configs_tracked(bottle_root, prefix, prev_configs)?;
+
+        // Create/update opt/<name> symlink if private root exists
+        let recorded_root = if has_private_content {
+            update_opt_symlink(prefix, &recipe.name, &install_root_rel)?;
+            Some(install_root_rel.clone())
+        } else {
+            None
+        };
+
+        // Strip quarantine at final destinations
+        if recipe.quarantine_strip {
+            if install_root_abs.exists() {
+                let _ = local::remove_quarantine(&install_root_abs);
+            }
+            for rel in &exposed_rel_paths {
+                let p = prefix.join(rel);
+                if fs::symlink_metadata(&p)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let _ = local::remove_quarantine(&p);
+                }
+            }
+        }
+
+        // Execute declarative post_install_steps
+        if let Some(ref meta) = recipe.homebrew_formula {
+            if !meta.post_install_steps.is_empty() {
+                let extra_exposed =
+                    run_post_install_steps_tracking(meta, &recipe.name, prefix, &install_root_abs)?;
+                for rel in extra_exposed {
+                    if !exposed_rel_paths.iter().any(|existing| existing == &rel) {
+                        exposed_rel_paths.push(rel);
+                    }
+                }
+            }
+        }
+
+        Ok((config_files, recorded_root))
+    })();
+
+    let (config_files, recorded_root) = match finalize_res {
+        Ok(res) => res,
+        Err(err) => {
+            rollback_install(backups, backup_root, Some((opt_link_path, prev_opt_target)));
+            return Err(err);
+        }
+    };
+
+    // Remove per-file and root backups only after finalization and post_install_steps succeed
     for (_, bak_opt) in backups {
         if let Some(bak) = bak_opt {
             let _ = fs::remove_file(bak);
@@ -2362,49 +2432,6 @@ pub fn install_extracted_bottle_to_prefix_with_opts(
     }
     if let Some(bak) = backup_root {
         let _ = fs::remove_dir_all(bak);
-    }
-
-    // Pacman-style etc/ config copy (never clobber user edits; skip bash_completion.d)
-    let prev_configs = cache
-        .find_by_type(&recipe.name, PackageType::Tool)
-        .map(|a| &a.config_files);
-    let config_files = copy_etc_configs_tracked(bottle_root, prefix, prev_configs)?;
-
-    // Create/update opt/<name> symlink if private root exists
-    let recorded_root = if has_private_content {
-        update_opt_symlink(prefix, &recipe.name, &install_root_rel)?;
-        Some(install_root_rel)
-    } else {
-        None
-    };
-
-    // Strip quarantine at final destinations
-    if recipe.quarantine_strip {
-        if install_root_abs.exists() {
-            let _ = local::remove_quarantine(&install_root_abs);
-        }
-        for rel in &exposed_rel_paths {
-            let p = prefix.join(rel);
-            if fs::symlink_metadata(&p)
-                .map(|m| !m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let _ = local::remove_quarantine(&p);
-            }
-        }
-    }
-
-    // Execute declarative post_install_steps
-    if let Some(ref meta) = recipe.homebrew_formula {
-        if !meta.post_install_steps.is_empty() {
-            let extra_exposed =
-                run_post_install_steps_tracking(meta, &recipe.name, prefix, &install_root_abs)?;
-            for rel in extra_exposed {
-                if !exposed_rel_paths.iter().any(|existing| existing == &rel) {
-                    exposed_rel_paths.push(rel);
-                }
-            }
-        }
     }
 
     Ok(InstalledToolRecord {
@@ -3811,5 +3838,44 @@ int main(void) {
         assert!(exposed.contains(&"bin/npm".to_string()));
         assert!(exposed.contains(&"bin/npx".to_string()));
         assert!(exposed.contains(&"share/man/man1/npm.1".to_string()));
+    }
+
+    #[test]
+    fn test_install_tool_rolls_back_on_post_install_step_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let bottle_root = tmp.path().join("bottle/failtool/1.0.0");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::create_dir_all(bottle_root.join("bin")).unwrap();
+        fs::create_dir_all(bottle_root.join("libexec")).unwrap();
+        fs::write(bottle_root.join("bin/failtool"), b"#!/bin/sh\necho hi\n").unwrap();
+        fs::write(bottle_root.join("libexec/helper"), b"helper").unwrap();
+
+        let val = serde_json::json!({
+            "name": "failtool",
+            "full_name": "failtool",
+            "versions": { "stable": "1.0.0", "bottle": true },
+            "post_install_defined": true,
+            "post_install_steps": [
+                { "path": { "path": "/tmp/evil_rollback_check" }, "type": "mkdir_p" }
+            ]
+        });
+
+        let recipe = parse_formula_json_value(&val).unwrap();
+        let cache = UpdateCache::new(vec![]);
+        let res = install_extracted_bottle_to_prefix(
+            &bottle_root,
+            &recipe,
+            "1.0.0",
+            "/opt/homebrew/Cellar",
+            true,
+            &prefix,
+            &cache,
+        );
+
+        assert!(res.is_err());
+        assert!(!prefix.join("bin/failtool").exists());
+        assert!(!prefix.join("pkg/failtool/1.0.0").exists());
+        assert!(fs::symlink_metadata(prefix.join("opt/failtool")).is_err());
     }
 }

@@ -11,11 +11,12 @@ use crate::local;
 use crate::migrate;
 use crate::network;
 use crate::paths;
+use crate::progress;
 use crate::recipe::{self, PackageType};
 use crate::self_update;
 use crate::tool_installer;
 use crate::version::{self, VersionComparison};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 
 fn parse_package_type_flag(args: &[String]) -> Result<Option<PackageType>, String> {
     let want_app = args.iter().any(|a| {
@@ -1483,6 +1484,102 @@ fn cmd_uninstall(query: &str, type_filter: Option<PackageType>) -> i32 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpdateCard {
+    lines: Vec<String>,
+}
+
+fn format_compact_update_card(
+    name: &str,
+    origin_badge: &str,
+    local_ver: &str,
+    remote_ver: &str,
+    managed: bool,
+) -> UpdateCard {
+    let line1 = format!("• \x1b[1m{}\x1b[0m {}", name, origin_badge);
+    let line2 = if managed {
+        format!("  [\x1b[33m{}\x1b[0m] → [\x1b[32m{}\x1b[0m]", local_ver, remote_ver)
+    } else {
+        format!(
+            "  [\x1b[33m{}\x1b[0m] → [\x1b[32m{}\x1b[0m] \x1b[33m(Unmanaged)\x1b[0m",
+            local_ver, remote_ver
+        )
+    };
+    UpdateCard {
+        lines: vec![line1, line2],
+    }
+}
+
+fn format_error_update_card(name: &str, origin_badge: &str, err: &str) -> UpdateCard {
+    let line1 = format!("• \x1b[1m{}\x1b[0m {}", name, origin_badge);
+    let line2 = format!("  \x1b[31mError: {}\x1b[0m", err);
+    UpdateCard {
+        lines: vec![line1, line2],
+    }
+}
+
+fn format_update_columns(cards: &[UpdateCard], term_width: usize) -> Vec<String> {
+    const MARGIN: usize = 2;
+    const COL_GAP: usize = 4;
+
+    if cards.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let max_left = cards
+        .iter()
+        .step_by(2)
+        .flat_map(|c| &c.lines)
+        .map(|l| progress::visible_width(l))
+        .max()
+        .unwrap_or(0);
+    let max_right = cards
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .flat_map(|c| &c.lines)
+        .map(|l| progress::visible_width(l))
+        .max()
+        .unwrap_or(0);
+
+    let two_cols = cards.len() >= 2 && MARGIN + max_left + COL_GAP + max_right <= term_width;
+
+    if two_cols {
+        let chunks: Vec<&[UpdateCard]> = cards.chunks(2).collect();
+        let total_rows = chunks.len();
+        for (row_idx, pair) in chunks.into_iter().enumerate() {
+            let left = &pair[0];
+            let right = pair.get(1);
+            let row_h = left.lines.len().max(right.map_or(0, |r| r.lines.len()));
+            for i in 0..row_h {
+                let l_str = left.lines.get(i).map(String::as_str).unwrap_or("");
+                if let Some(r_str) = right.and_then(|r| r.lines.get(i)) {
+                    let pad = max_left.saturating_sub(progress::visible_width(l_str)) + COL_GAP;
+                    out.push(format!("  {}{}{}", l_str, " ".repeat(pad), r_str));
+                } else {
+                    out.push(format!("  {}", l_str));
+                }
+            }
+            if row_idx + 1 < total_rows {
+                out.push(String::new());
+            }
+        }
+    } else {
+        let total_cards = cards.len();
+        for (idx, card) in cards.iter().enumerate() {
+            for line in &card.lines {
+                out.push(format!("  {}", line));
+            }
+            if idx + 1 < total_cards {
+                out.push(String::new());
+            }
+        }
+    }
+
+    out
+}
+
 /// `rpm update` — check remotes, compare versions with >, and write `local/cache.toml`.
 fn cmd_update(verbose: bool) -> i32 {
     if verbose {
@@ -1524,6 +1621,10 @@ fn cmd_update(verbose: bool) -> i32 {
     let mut cached_apps: Vec<CachedApp> = Vec::new();
     let mut had_errors = false;
     let total = installed_recipes.len();
+    let mut up_to_date_count: usize = 0;
+    let mut unmanaged_update_count: usize = 0;
+    let mut default_cards: Vec<UpdateCard> = Vec::new();
+    let is_tty = std::io::stdout().is_terminal();
 
     for (idx, (recipe, local_version)) in installed_recipes.into_iter().enumerate() {
         let is_last = idx + 1 == total;
@@ -1533,6 +1634,16 @@ fn cmd_update(verbose: bool) -> i32 {
         } else {
             "  \x1b[38;2;90;90;90m│\x1b[0m  "
         };
+
+        if !verbose && is_tty {
+            print!(
+                "\r  \x1b[90mChecking ({}/{}) {}...\x1b[0m\x1b[K",
+                idx + 1,
+                total,
+                recipe.name
+            );
+            let _ = std::io::stdout().flush();
+        }
 
         let prev_entry = previous_cache
             .as_ref()
@@ -1561,12 +1672,12 @@ fn cmd_update(verbose: bool) -> i32 {
                     _ => false,
                 };
 
-                println!(
-                    "  \x1b[38;2;90;90;90m{}\x1b[0m \x1b[1m{}\x1b[0m {}",
-                    branch, recipe.name, origin_badge
-                );
-
                 if verbose {
+                    println!(
+                        "  \x1b[38;2;90;90;90m{}\x1b[0m \x1b[1m{}\x1b[0m {}",
+                        branch, recipe.name, origin_badge
+                    );
+
                     match comparison {
                         VersionComparison::UpdateAvailable => {
                             if !managed {
@@ -1592,7 +1703,7 @@ fn cmd_update(verbose: bool) -> i32 {
                         }
                         VersionComparison::UpToDate => {
                             println!(
-                                "{}✨ Local: [\x1b[32m{}\x1b[0m] == Upstream: [\x1b[32m{}\x1b[0m] (Current){}",
+                                "{}✨ Local: [\x1b[32m{}\x1b[0m] == Upstream: [\x1b[32m{}\x1b[0m]{}",
                                 detail_indent,
                                 effective_local,
                                 remote_version,
@@ -1630,28 +1741,18 @@ fn cmd_update(verbose: bool) -> i32 {
                     match comparison {
                         VersionComparison::UpdateAvailable => {
                             if !managed {
-                                println!(
-                                    "{}Local: [\x1b[33m{}\x1b[0m] < Upstream: [\x1b[32m{}\x1b[0m] \x1b[33m(Unmanaged — skipping)\x1b[0m",
-                                    detail_indent, effective_local, remote_version
-                                );
-                            } else {
-                                println!(
-                                    "{}Local: [\x1b[33m{}\x1b[0m] < Upstream: [\x1b[32m{}\x1b[0m] \x1b[32m(Update available)\x1b[0m",
-                                    detail_indent, effective_local, remote_version
-                                );
+                                unmanaged_update_count += 1;
                             }
+                            default_cards.push(format_compact_update_card(
+                                &recipe.name,
+                                &origin_badge,
+                                &effective_local,
+                                &remote_version,
+                                managed,
+                            ));
                         }
-                        VersionComparison::UpToDate => {
-                            println!(
-                                "{}Local: [\x1b[32m{}\x1b[0m] == Upstream: [\x1b[32m{}\x1b[0m] \x1b[90m(Current)\x1b[0m",
-                                detail_indent, effective_local, remote_version
-                            );
-                        }
-                        VersionComparison::AheadOfUpstream => {
-                            println!(
-                                "{}Local: [\x1b[35m{}\x1b[0m] > Upstream: [\x1b[36m{}\x1b[0m] \x1b[36m(Ahead of upstream)\x1b[0m",
-                                detail_indent, effective_local, remote_version
-                            );
+                        VersionComparison::UpToDate | VersionComparison::AheadOfUpstream => {
+                            up_to_date_count += 1;
                         }
                         VersionComparison::NotInstalled => {}
                     }
@@ -1669,15 +1770,32 @@ fn cmd_update(verbose: bool) -> i32 {
                 ));
             }
             Err(e) => {
-                println!(
-                    "  \x1b[38;2;90;90;90m{}\x1b[0m \x1b[1m{}\x1b[0m {}",
-                    branch, recipe.name, origin_badge
-                );
-                println!("{}\x1b[31mError ({})\x1b[0m", detail_indent, e);
+                if verbose {
+                    println!(
+                        "  \x1b[38;2;90;90;90m{}\x1b[0m \x1b[1m{}\x1b[0m {}",
+                        branch, recipe.name, origin_badge
+                    );
+                    println!("{}\x1b[31mError ({})\x1b[0m", detail_indent, e);
+                } else {
+                    default_cards.push(format_error_update_card(&recipe.name, &origin_badge, &e));
+                }
                 if let Some(prev) = prev_entry {
                     cached_apps.push(prev.clone());
                 }
                 had_errors = true;
+            }
+        }
+    }
+
+    if !verbose {
+        if is_tty {
+            print!("\r\x1b[K");
+            let _ = std::io::stdout().flush();
+        }
+        if !default_cards.is_empty() {
+            println!();
+            for line in format_update_columns(&default_cards, progress::get_terminal_width()) {
+                println!("{}", line);
             }
         }
     }
@@ -1736,12 +1854,29 @@ fn cmd_update(verbose: bool) -> i32 {
             "\x1b[1;34m==>\x1b[0m Managed installs: \x1b[1m{}\x1b[0m",
             managed_count
         );
-    } else {
+    } else if !default_cards.is_empty() {
         println!();
     }
 
     if pending == 0 {
-        println!("\x1b[1;34m==>\x1b[0m All tracked apps are up to date.");
+        if !verbose && unmanaged_update_count > 0 {
+            println!(
+                "\x1b[1;34m==>\x1b[0m All managed packages are up to date ({} unmanaged update(s) skipped).",
+                unmanaged_update_count
+            );
+        } else {
+            println!(
+                "\x1b[1;34m==>\x1b[0m All {} installed package(s) are up to date.",
+                total
+            );
+        }
+    } else if !verbose && up_to_date_count > 0 {
+        println!(
+            "\x1b[1;34m==>\x1b[0m {} update(s) available ({} up to date). Run \x1b[1m{} upgrade\x1b[0m when ready.",
+            pending,
+            up_to_date_count,
+            paths::runner_cmd()
+        );
     } else {
         println!(
             "\x1b[1;34m==>\x1b[0m {} update(s) available. Run \x1b[1m{} upgrade\x1b[0m when ready.",
@@ -2285,5 +2420,47 @@ cask = "vlc"
             let args = vec!["rpm".to_string(), flag.to_string()];
             assert_eq!(run(&args), 0);
         }
+    }
+
+    #[test]
+    fn test_format_update_columns_two_col_and_narrow_fallback() {
+        let cards = vec![
+            format_compact_update_card("qBittorrent", "[recipe: rpm]", "5.0.0", "5.1.0", true),
+            format_compact_update_card("Ghostty", "[recipe: homebrew (verified)]", "1.3.0", "1.4.0", true),
+            format_compact_update_card("VLC", "[recipe: homebrew (verified)]", "3.0.20", "3.0.21", false),
+        ];
+
+        for card in &cards {
+            for line in &card.lines {
+                assert!(!line.contains("(Current)"));
+            }
+        }
+
+        // Wide terminal -> 2-column layout: row 0 (2 lines) + blank + row 1 (2 lines) = 5 lines
+        let wide = format_update_columns(&cards, 140);
+        assert_eq!(wide.len(), 5);
+        assert!(wide[0].contains("qBittorrent") && wide[0].contains("Ghostty"));
+        assert!(wide[1].contains("5.0.0") && wide[1].contains("1.3.0"));
+        assert!(wide[2].is_empty());
+        assert!(wide[3].contains("VLC") && !wide[3].ends_with(' '));
+        assert!(wide[4].contains("(Unmanaged)"));
+
+        // Verify right-column starts align across lines in row 0 (char column, accounting for 2-space indent on line 2)
+        let strip_ansi = |s: &str| -> String {
+            let re = regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap();
+            re.replace_all(s, "").into_owned()
+        };
+        let char_col = |s: &str, needle: &str| -> usize {
+            let byte_idx = s.find(needle).unwrap();
+            s[..byte_idx].chars().count()
+        };
+        let p0 = strip_ansi(&wide[0]);
+        let p1 = strip_ansi(&wide[1]);
+        assert_eq!(char_col(&p0, "• Ghostty") + 2, char_col(&p1, "[1.3.0]"));
+
+        // Narrow terminal -> 1-column fallback: 3 cards * 2 lines + 2 blanks = 8 lines
+        let narrow = format_update_columns(&cards, 60);
+        assert_eq!(narrow.len(), 8);
+        assert!(narrow[0].contains("qBittorrent") && !narrow[0].contains("Ghostty"));
     }
 }

@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.7.0] - 2026-12-10
+
+### Added
+- **Atomic Post-Install Rollback Coverage**: Added unit test `test_install_tool_rolls_back_on_post_install_step_failure` verifying failed `post_install_steps` leave no orphaned binaries, symlinks, or `pkg/`/`opt/` roots behind.
+
+### Changed
+- **Half-Screen Progress Bar Cap (`src/progress.rs`)**: Capped download and install progress bar width at half of the logical display width on macOS (combining CoreGraphics display geometry with `TIOCGWINSZ` pixel/column dimensions) so bars stay compact on wide displays while still scaling down on narrow terminals.
+- **Streamlined Responsive `rpm update` Output (`src/cli.rs`)**: Switched `rpm update` to display compact 2-column cards on wide terminals (automatically falling back to 1 column when narrow), show only packages with updates or errors by default, show a transient TTY check line, and removed the redundant `(Current)` label everywhere.
+
+### Fixed
+- **Full Finalization Rollback in Tool Installer (`src/tool_installer.rs`)**: Retained staged file backups, prior `pkg/`/`deps/` root backups, and previous `opt/<name>` symlink targets until after `etc/` config copying, `opt/` symlink updates, quarantine stripping, and declarative `post_install_steps` all complete cleanly, rolling back all changes on error.
+
 ## [0.6.5] - 2026-12-10
 
 ### Fixed

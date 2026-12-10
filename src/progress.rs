@@ -709,7 +709,8 @@ pub fn render_install_progress_line(
     )
 }
 
-/// Renders a single formatted progress line with the specified bar color and indent fitting strictly within `term_width - 1` columns.
+/// Renders a single formatted progress line with the specified bar color and indent fitting strictly
+/// within `min(term_width, get_half_screen_max_columns()) - 1` columns.
 #[allow(clippy::too_many_arguments)]
 pub fn render_colored_progress_line(
     downloaded: u64,
@@ -719,6 +720,35 @@ pub fn render_colored_progress_line(
     is_done: bool,
     marquee_pos: &mut usize,
     term_width: usize,
+    bar_color: &str,
+    indent: &str,
+) -> String {
+    render_colored_progress_line_capped(
+        downloaded,
+        total,
+        speed,
+        elapsed,
+        is_done,
+        marquee_pos,
+        term_width,
+        get_half_screen_max_columns(),
+        bar_color,
+        indent,
+    )
+}
+
+/// Renders a single formatted progress line with an explicit `max_line_width` cap, fitting within
+/// `min(term_width, max_line_width) - 1` columns.
+#[allow(clippy::too_many_arguments)]
+pub fn render_colored_progress_line_capped(
+    downloaded: u64,
+    total: Option<u64>,
+    speed: f64,
+    elapsed: Duration,
+    is_done: bool,
+    marquee_pos: &mut usize,
+    term_width: usize,
+    max_line_width: usize,
     bar_color: &str,
     indent: &str,
 ) -> String {
@@ -785,7 +815,8 @@ pub fn render_colored_progress_line(
     // Frame when right_text is present: indent_width + prefix_width + 1 (space) + 1 ('[') + bar_len + 1 (']') + 1 (space) + right_text_width
     let right_width = visible_width(&right_text);
     let full_overhead = indent_width + 4 + prefix_width + right_width;
-    let max_avail = term_width.saturating_sub(1);
+    let effective_width = term_width.min(max_line_width);
+    let max_avail = effective_width.saturating_sub(1);
 
     // Adjust right text if terminal is narrow
     let (final_right, bar_len) = if max_avail >= full_overhead + 8 {
@@ -878,11 +909,116 @@ pub fn visible_width(s: &str) -> usize {
     count
 }
 
+pub const DEFAULT_MAX_PROGRESS_COLS: usize = 110;
+pub const MIN_CAP_PROGRESS_COLS: usize = 55;
+
 pub fn get_terminal_width() -> usize {
     if let Some((terminal_size::Width(w), _)) = terminal_size::terminal_size() {
         (w as usize).max(20)
     } else {
         80
+    }
+}
+
+/// Computes the column cap equal to half the main display's UI-scale width in terminal columns.
+pub fn compute_half_screen_max_columns(
+    display_points: usize,
+    backing_scale: f64,
+    ws_col: usize,
+    ws_xpixel: usize,
+) -> usize {
+    if display_points == 0 {
+        return DEFAULT_MAX_PROGRESS_COLS;
+    }
+
+    let cell_pts = if ws_col > 0 && ws_xpixel > 0 {
+        let raw_cell = ws_xpixel as f64 / ws_col as f64;
+        // Distinguish 2x backing-pixel terminals (Ghostty/Kitty/WezTerm) from 1x point terminals (Terminal.app/iTerm2)
+        let pts = if backing_scale > 1.05
+            && (ws_xpixel > display_points || raw_cell >= 13.5)
+        {
+            raw_cell / backing_scale
+        } else {
+            raw_cell
+        };
+        pts.clamp(4.0, 32.0)
+    } else {
+        8.0
+    };
+
+    let half_cols = ((display_points as f64 / 2.0) / cell_pts).round() as usize;
+    half_cols.max(MIN_CAP_PROGRESS_COLS)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_display {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayPixelsWide(display: u32) -> usize;
+        fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *const c_void);
+    }
+
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+
+    const TIOCGWINSZ: u64 = 0x4008_7468;
+
+    pub fn query_half_screen_max_columns() -> usize {
+        let (display_points, backing_scale) = unsafe {
+            let display = CGMainDisplayID();
+            let points = CGDisplayPixelsWide(display);
+            let mode = CGDisplayCopyDisplayMode(display);
+            let pixel_width = if !mode.is_null() {
+                let pw = CGDisplayModeGetPixelWidth(mode);
+                CGDisplayModeRelease(mode);
+                pw
+            } else {
+                0
+            };
+            let scale = if pixel_width > 0 && points > 0 {
+                pixel_width as f64 / points as f64
+            } else {
+                1.0
+            };
+            (points, scale)
+        };
+
+        let mut ws = Winsize::default();
+        let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
+        let (ws_col, ws_xpixel) = if ok == 0 {
+            (ws.ws_col as usize, ws.ws_xpixel as usize)
+        } else {
+            (0, 0)
+        };
+
+        super::compute_half_screen_max_columns(display_points, backing_scale, ws_col, ws_xpixel)
+    }
+}
+
+/// Returns the maximum line width in columns corresponding to half the active display's horizontal width.
+pub fn get_half_screen_max_columns() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        macos_display::query_half_screen_max_columns()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        DEFAULT_MAX_PROGRESS_COLS
     }
 }
 
@@ -1205,6 +1341,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_compute_half_screen_max_columns_scales_for_display_and_terminals() {
+        // 100%-scale ~3456pt display with 8pt-wide cells
+        assert_eq!(compute_half_screen_max_columns(3456, 1.0, 200, 1600), 216);
+        // 2x Retina 1728pt display on 1x-point terminal (Terminal.app / iTerm2)
+        assert_eq!(compute_half_screen_max_columns(1728, 2.0, 100, 800), 108);
+        // 2x Retina 1728pt display on 2x-backing-pixel terminal (Ghostty / Kitty / WezTerm)
+        assert_eq!(compute_half_screen_max_columns(1728, 2.0, 100, 1600), 108);
+        // Missing ws_xpixel fallback uses 8pt cell width
+        assert_eq!(compute_half_screen_max_columns(1512, 2.0, 120, 0), 95);
+        // Headless fallback
+        assert_eq!(
+            compute_half_screen_max_columns(0, 1.0, 0, 0),
+            DEFAULT_MAX_PROGRESS_COLS
+        );
+    }
+
+    #[test]
+    fn test_render_progress_line_stops_growing_at_half_screen_cap() {
+        let mut marquee = 0;
+        let cap = 100;
+        let width_of = |line: &str| visible_width(line);
+        let bar_len_of = |line: &str| {
+            let start = line.find('[').unwrap();
+            let end = line.find(']').unwrap();
+            visible_width(&line[start + 1..end])
+        };
+
+        let l60 = render_colored_progress_line_capped(
+            25_000_000,
+            Some(50_000_000),
+            5_000_000.0,
+            Duration::from_secs(5),
+            false,
+            &mut marquee,
+            60,
+            cap,
+            ORANGE,
+            DOWNLOAD_INDENT,
+        );
+        let l80 = render_colored_progress_line_capped(
+            25_000_000,
+            Some(50_000_000),
+            5_000_000.0,
+            Duration::from_secs(5),
+            false,
+            &mut marquee,
+            80,
+            cap,
+            ORANGE,
+            DOWNLOAD_INDENT,
+        );
+        let l100 = render_colored_progress_line_capped(
+            25_000_000,
+            Some(50_000_000),
+            5_000_000.0,
+            Duration::from_secs(5),
+            false,
+            &mut marquee,
+            100,
+            cap,
+            ORANGE,
+            DOWNLOAD_INDENT,
+        );
+        let l160 = render_colored_progress_line_capped(
+            25_000_000,
+            Some(50_000_000),
+            5_000_000.0,
+            Duration::from_secs(5),
+            false,
+            &mut marquee,
+            160,
+            cap,
+            ORANGE,
+            DOWNLOAD_INDENT,
+        );
+        let l260 = render_colored_progress_line_capped(
+            25_000_000,
+            Some(50_000_000),
+            5_000_000.0,
+            Duration::from_secs(5),
+            false,
+            &mut marquee,
+            260,
+            cap,
+            ORANGE,
+            DOWNLOAD_INDENT,
+        );
+        let inst260 = render_colored_progress_line_capped(
+            25_000_000,
+            Some(50_000_000),
+            5_000_000.0,
+            Duration::from_secs(5),
+            false,
+            &mut marquee,
+            260,
+            cap,
+            GREEN,
+            INSTALL_INDENT,
+        );
+
+        assert!(width_of(&l80) > width_of(&l60));
+        assert!(width_of(&l100) <= 99);
+        assert_eq!(width_of(&l100), width_of(&l160));
+        assert_eq!(width_of(&l160), width_of(&l260));
+        assert_eq!(bar_len_of(&l260), bar_len_of(&inst260));
     }
 }
 
