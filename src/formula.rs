@@ -722,6 +722,7 @@ pub fn parse_formula_json_value(val: &serde_json::Value) -> Result<Recipe, Strin
         suite_dir: None,
         extra_bundles: Vec::new(),
         cli_binaries: Vec::new(),
+        font_files: Vec::new(),
         homepage,
         description,
         license,

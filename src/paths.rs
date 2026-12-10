@@ -117,6 +117,17 @@ pub fn staging_dir() -> PathBuf {
     }
 }
 
+/// Directory where managed fonts (`package_type = "font"`) are installed.
+/// - Dev mode: `<repo>/local/fonts`
+/// - Installed mode: `~/Library/Fonts`
+pub fn fonts_dir() -> PathBuf {
+    if is_dev_mode() {
+        dev_root().join("local").join("fonts")
+    } else {
+        user_home_dir().join("Library").join("Fonts")
+    }
+}
+
 /// Root prefix where CLI tools (`package_type = "tool"`) and their dependencies are installed.
 /// - Dev mode: `<repo>/local`
 /// - Installed mode: `/opt/rpm`
@@ -259,6 +270,7 @@ mod tests {
             staging_dir(),
             PathBuf::from("/Users/tester/Library/Caches/rpm/staging")
         );
+        assert_eq!(fonts_dir(), PathBuf::from("/Users/tester/Library/Fonts"));
         assert_eq!(tool_prefix(), PathBuf::from("/opt/rpm"));
         assert_eq!(tool_bin_dir(), PathBuf::from("/opt/rpm/bin"));
         assert_eq!(tool_sbin_dir(), PathBuf::from("/opt/rpm/sbin"));
@@ -294,6 +306,7 @@ mod tests {
             staging_dir(),
             PathBuf::from("/tmp/custom_rpm_dev/local/staging")
         );
+        assert_eq!(fonts_dir(), PathBuf::from("/tmp/custom_rpm_dev/local/fonts"));
         assert_eq!(tool_prefix(), PathBuf::from("/tmp/custom_rpm_dev/local"));
         assert_eq!(
             tool_prefix_abs(),

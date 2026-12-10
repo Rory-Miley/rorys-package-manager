@@ -25,11 +25,23 @@ fn parse_package_type_flag(args: &[String]) -> Result<Option<PackageType>, Strin
     let want_tool = args.iter().any(|a| {
         matches!(a.as_str(), "--tool" | "-tool" | "--formula" | "-formula")
     });
-    match (want_app, want_tool) {
-        (true, true) => Err("Cannot pass both --app and --tool flags together.".to_string()),
-        (true, false) => Ok(Some(PackageType::App)),
-        (false, true) => Ok(Some(PackageType::Tool)),
-        (false, false) => Ok(None),
+    let want_font = args.iter().any(|a| {
+        matches!(a.as_str(), "--font" | "-font" | "--fonts" | "-fonts")
+    });
+    let mut selected = Vec::new();
+    if want_app {
+        selected.push(PackageType::App);
+    }
+    if want_tool {
+        selected.push(PackageType::Tool);
+    }
+    if want_font {
+        selected.push(PackageType::Font);
+    }
+    match selected.len() {
+        0 => Ok(None),
+        1 => Ok(Some(selected[0])),
+        _ => Err("Cannot combine --app, --tool, and --font flags.".to_string()),
     }
 }
 
@@ -62,20 +74,34 @@ fn parse_migrate_scope(args: &[String]) -> migrate::MigrateScope {
                 | "-formula"
         )
     });
-    match (want_apps, want_tools) {
-        (true, true) => migrate::MigrateScope::Both,
-        (true, false) => migrate::MigrateScope::Apps,
-        (false, true) => migrate::MigrateScope::Tools,
-        (false, false) => migrate::MigrateScope::Prompt,
+    let want_fonts = args.iter().any(|a| {
+        matches!(a.as_str(), "--fonts" | "-fonts" | "--font" | "-font")
+    });
+    let want_all = args.iter().any(|a| matches!(a.as_str(), "--all" | "-all"));
+    if want_all {
+        return migrate::MigrateScope::All;
+    }
+    match (want_apps, want_tools, want_fonts) {
+        (true, true, true) => migrate::MigrateScope::All,
+        (true, true, false) => migrate::MigrateScope::Both,
+        (true, false, false) => migrate::MigrateScope::Apps,
+        (false, true, false) => migrate::MigrateScope::Tools,
+        (false, false, true) => migrate::MigrateScope::Fonts,
+        (_, _, true) => migrate::MigrateScope::All,
+        (false, false, false) => migrate::MigrateScope::Prompt,
     }
 }
 
 fn format_disambiguation_error(cmd_sub: &str, query: &str) -> String {
     format!(
-        "\x1b[31mError:\x1b[0m '{}' matches both an app (GUI cask) and a CLI tool (formula).\n\
+        "\x1b[31mError:\x1b[0m '{}' matches multiple package types (app, tool, or font).\n\
          Please specify which one you want:\n  \
          {} {} --tool {}\n  \
-         {} {} --app {}",
+         {} {} --app {}\n  \
+         {} {} --font {}",
+        query,
+        paths::runner_cmd(),
+        cmd_sub,
         query,
         paths::runner_cmd(),
         cmd_sub,
@@ -315,16 +341,16 @@ fn print_help() {
   update [-v]            Check installed apps & tools against upstream, evaluate versions, and write update cache
   upgrade [-v] [-c] [--no-quarantine]
                          Download, verify SHA-256, and install pending updates (from cache)
-  install [-v] [-c] [--app | --tool] [--upstream | --verified] [--no-quarantine] <package>...
-                         Install one or more apps or CLI tools on-demand (-c for clean install)
-  uninstall [--app | --tool] <package>
-                         Safely remove a managed app or CLI tool (auto-cleans unused deps)
+  install [-v] [-c] [--app | --tool | --font] [--upstream | --verified] [--no-quarantine] <package>...
+                         Install one or more apps, CLI tools, or fonts on-demand (-c for clean install)
+  uninstall [--app | --tool | --font] <package>
+                         Safely remove a managed app, CLI tool, or font (auto-cleans unused deps)
   cleanup [pkg] [-v]     Remove cached downloads from staging (or for a specific package)
   list [-v]              List installed packages and their versions (use -v or -verbose for details)
   homebrew [-default | -upstream | -request]
                          View or set default download verification track for Homebrew casks
-  migrate [homebrew] [--apps | --tools] [--dry-run] [-v] [--upstream | --verified]
-                         Interactively adopt Homebrew GUI apps and/or CLI tools into rpm
+  migrate [homebrew] [--apps | --tools | --fonts | --all] [--dry-run] [-v] [--upstream | --verified]
+                         Interactively adopt Homebrew GUI apps, CLI tools, and/or fonts into rpm
   self-update [-v]       Update rpm itself from GitHub Releases and sync native recipes
   version, -v, --version Show the installed rpm version
   help                   Show this message
@@ -386,6 +412,12 @@ fn print_recipe_entry(
         } else {
             format!("{}/bin", paths::tool_prefix().display())
         }
+    } else if r.is_font() {
+        let count = cache_entry
+            .map(|c| c.installed_files.len())
+            .filter(|&n| n > 0)
+            .unwrap_or(r.font_files.len());
+        format!("{} ({} font file(s))", paths::fonts_dir().display(), count)
     } else if let Some(ref suite) = r.suite_dir {
         format!("/Applications/{}/ [suite]", suite)
     } else if !r.extra_bundles.is_empty() {
@@ -445,10 +477,13 @@ fn partition_installed_list<'a>(
 ) -> Vec<(&'static str, Vec<InstalledListItem<'a>>)> {
     let mut apps = Vec::new();
     let mut tools = Vec::new();
+    let mut fonts = Vec::new();
     let mut dependencies = Vec::new();
 
     for item in items {
-        if !item.recipe.is_tool() {
+        if item.recipe.is_font() {
+            fonts.push(item);
+        } else if !item.recipe.is_tool() {
             apps.push(item);
         } else if item
             .entry
@@ -461,10 +496,15 @@ fn partition_installed_list<'a>(
         }
     }
 
-    [("Apps", apps), ("Tools", tools), ("Dependencies", dependencies)]
-        .into_iter()
-        .filter(|(_, entries)| !entries.is_empty())
-        .collect()
+    [
+        ("Apps", apps),
+        ("Tools", tools),
+        ("Fonts", fonts),
+        ("Dependencies", dependencies),
+    ]
+    .into_iter()
+    .filter(|(_, entries)| !entries.is_empty())
+    .collect()
 }
 
 fn format_compact_list_output(
@@ -665,37 +705,48 @@ pub(crate) fn generate_cask_recipe_toml(
     };
 
     let mut artifact_lines = String::new();
-    if let Some(ref suite) = info.suite_dir {
-        if !suite.trim().is_empty() {
-            artifact_lines.push_str(&format!(
-                "suite_dir = \"{}\"\n",
-                suite.replace('"', "\\\"")
-            ));
-        }
-    }
-    if !info.bundle_name.trim().is_empty() {
-        artifact_lines.push_str(&format!(
-            "bundle_name = \"{}\"\n",
-            info.bundle_name.replace('"', "\\\"")
-        ));
-    }
-    if !info.extra_bundles.is_empty() {
-        let extras = info
-            .extra_bundles
+    let mut cli_binaries_block = String::new();
+    if info.is_font_cask() {
+        artifact_lines.push_str("package_type = \"font\"\n");
+        let fonts = info
+            .font_files
             .iter()
-            .map(|b| format!("\"{}\"", b.replace('"', "\\\"")))
+            .map(|f| format!("\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\"")))
             .collect::<Vec<_>>()
             .join(", ");
-        artifact_lines.push_str(&format!("extra_bundles = [{}]\n", extras));
-    }
+        artifact_lines.push_str(&format!("font_files = [{}]\n", fonts));
+    } else {
+        if let Some(ref suite) = info.suite_dir {
+            if !suite.trim().is_empty() {
+                artifact_lines.push_str(&format!(
+                    "suite_dir = \"{}\"\n",
+                    suite.replace('"', "\\\"")
+                ));
+            }
+        }
+        if !info.bundle_name.trim().is_empty() {
+            artifact_lines.push_str(&format!(
+                "bundle_name = \"{}\"\n",
+                info.bundle_name.replace('"', "\\\"")
+            ));
+        }
+        if !info.extra_bundles.is_empty() {
+            let extras = info
+                .extra_bundles
+                .iter()
+                .map(|b| format!("\"{}\"", b.replace('"', "\\\"")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            artifact_lines.push_str(&format!("extra_bundles = [{}]\n", extras));
+        }
 
-    let mut cli_binaries_block = String::new();
-    for bin in &info.cli_binaries {
-        cli_binaries_block.push_str(&format!(
-            "\n[[cli_binaries]]\nsource = \"{}\"\ntarget = \"{}\"\n",
-            bin.source.replace('\\', "\\\\").replace('"', "\\\""),
-            bin.target.replace('\\', "\\\\").replace('"', "\\\"")
-        ));
+        for bin in &info.cli_binaries {
+            cli_binaries_block.push_str(&format!(
+                "\n[[cli_binaries]]\nsource = \"{}\"\ntarget = \"{}\"\n",
+                bin.source.replace('\\', "\\\\").replace('"', "\\\""),
+                bin.target.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
     }
 
     match track {
@@ -775,43 +826,55 @@ fn finalize_cask_resolution(
         );
     }
 
-    let mut target_paths: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(ref suite) = info.suite_dir {
-        let trimmed = suite.trim();
-        if !trimmed.is_empty() {
-            target_paths.push(std::path::PathBuf::from(format!("/Applications/{}", trimmed)));
+    let is_font = info.is_font_cask();
+    if is_font {
+        if let Err(err) = installer::check_unmanaged_font_targets(
+            &info.name,
+            &info.token,
+            &info.font_files,
+        ) {
+            eprintln!("\x1b[31mError:\x1b[0m {}", err);
+            return None;
         }
-    }
-    if !info.bundle_name.trim().is_empty() {
-        let clean_bundle = if info.bundle_name.ends_with(".app") {
-            info.bundle_name.clone()
-        } else {
-            format!("{}.app", info.bundle_name)
-        };
-        target_paths.push(std::path::PathBuf::from(format!(
-            "/Applications/{}",
-            clean_bundle
-        )));
-    }
-    for extra in &info.extra_bundles {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
-            let clean = if trimmed.ends_with(".app") {
-                trimmed.to_string()
+    } else {
+        let mut target_paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(ref suite) = info.suite_dir {
+            let trimmed = suite.trim();
+            if !trimmed.is_empty() {
+                target_paths.push(std::path::PathBuf::from(format!("/Applications/{}", trimmed)));
+            }
+        }
+        if !info.bundle_name.trim().is_empty() {
+            let clean_bundle = if info.bundle_name.ends_with(".app") {
+                info.bundle_name.clone()
             } else {
-                format!("{}.app", trimmed)
+                format!("{}.app", info.bundle_name)
             };
-            target_paths.push(std::path::PathBuf::from(format!("/Applications/{}", clean)));
+            target_paths.push(std::path::PathBuf::from(format!(
+                "/Applications/{}",
+                clean_bundle
+            )));
         }
-    }
-    if let Err(err) = installer::check_unmanaged_app_targets(
-        &info.name,
-        &info.token,
-        &target_paths,
-        &[&info.bundle_name, info.suite_dir.as_deref().unwrap_or("")],
-    ) {
-        eprintln!("\x1b[31mError:\x1b[0m {}", err);
-        return None;
+        for extra in &info.extra_bundles {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                let clean = if trimmed.ends_with(".app") {
+                    trimmed.to_string()
+                } else {
+                    format!("{}.app", trimmed)
+                };
+                target_paths.push(std::path::PathBuf::from(format!("/Applications/{}", clean)));
+            }
+        }
+        if let Err(err) = installer::check_unmanaged_app_targets(
+            &info.name,
+            &info.token,
+            &target_paths,
+            &[&info.bundle_name, info.suite_dir.as_deref().unwrap_or("")],
+        ) {
+            eprintln!("\x1b[31mError:\x1b[0m {}", err);
+            return None;
+        }
     }
 
     if info.disabled {
@@ -843,7 +906,8 @@ fn finalize_cask_resolution(
     });
 
     let toml_content = generate_cask_recipe_toml(&info, effective_track, force_quarantine_strip);
-    let cask_dir = paths::recipes_dir().join("homebrew").join("cask");
+    let sub_dir = if is_font { "font" } else { "cask" };
+    let cask_dir = paths::recipes_dir().join("homebrew").join(sub_dir);
     let _ = std::fs::create_dir_all(&cask_dir);
     let recipe_path = cask_dir.join(format!("{}.toml", info.token));
 
@@ -953,6 +1017,7 @@ fn resolve_single_query(
                         let sub = match pkg_type {
                             PackageType::App => "app",
                             PackageType::Tool => "tool",
+                            PackageType::Font => "font",
                         };
                         let dest_dir = paths::recipes_dir().join("rpm").join(sub);
                         let _ = std::fs::create_dir_all(&dest_dir);
@@ -984,12 +1049,17 @@ fn resolve_single_query(
 
     // 2. Check Homebrew Cask & Formula APIs according to `type_filter`
     let lookup_token = target_cask_token.as_deref().unwrap_or(query);
-    let check_cask = type_filter.map_or(true, |t| t == PackageType::App);
+    let check_cask = type_filter.map_or(true, |t| t == PackageType::App || t == PackageType::Font);
     let check_formula = !switching_track && type_filter.map_or(true, |t| t == PackageType::Tool);
 
     let cask_res = if check_cask {
         match network::try_fetch_homebrew_cask_info(lookup_token) {
-            Ok(opt) => opt,
+            Ok(Some(info)) => match type_filter {
+                Some(PackageType::App) if info.is_font_cask() => None,
+                Some(PackageType::Font) if !info.is_font_cask() => None,
+                _ => Some(info),
+            },
+            Ok(None) => None,
             Err(e) => {
                 if verbose {
                     eprintln!("    \x1b[90m(Homebrew Cask API: {})\x1b[0m", e);
@@ -1049,6 +1119,7 @@ fn resolve_single_query(
             let kind_str = match type_filter {
                 Some(PackageType::App) => "apps / Homebrew casks",
                 Some(PackageType::Tool) => "tools / Homebrew formulae",
+                Some(PackageType::Font) => "fonts / Homebrew font casks",
                 None => "rpm recipes or Homebrew casks/formulae",
             };
             eprintln!(
@@ -1148,10 +1219,13 @@ fn cmd_install(
     }
 
     let mut app_recipes: Vec<recipe::Recipe> = Vec::new();
+    let mut font_recipes: Vec<recipe::Recipe> = Vec::new();
     let mut tool_roots: Vec<recipe::Recipe> = Vec::new();
     for rec in resolved_list {
         if rec.is_tool() {
             tool_roots.push(rec);
+        } else if rec.is_font() {
+            font_recipes.push(rec);
         } else {
             app_recipes.push(rec);
         }
@@ -1227,6 +1301,69 @@ fn cmd_install(
             bundle_name: recipe.bundle_name.clone(),
             suite_dir: recipe.suite_dir.clone(),
             extra_bundles: recipe.extra_bundles.clone(),
+            local_version: None,
+            remote_version,
+            download_url,
+            expected_sha256: recipe.sha256.clone().or(resolved_sha),
+            quarantine_strip: recipe.quarantine_strip || force_quarantine_strip,
+            origin_badge: format!(" {}", recipe.origin().colored_badge()),
+            recipe: Some(recipe),
+            ..Default::default()
+        });
+    }
+
+    // 1b. Prepare Font tasks
+    for recipe in font_recipes {
+        let alias = recipe
+            .aliases
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or(&recipe.name);
+        if let Err(err) =
+            installer::check_unmanaged_font_targets(&recipe.name, alias, &recipe.font_files)
+        {
+            eprintln!("\x1b[31mError:\x1b[0m {}", err);
+            return 1;
+        }
+        let is_managed = cache::was_managed_by_type(&recipe.name, PackageType::Font);
+        if verbose {
+            println!(
+                "\x1b[1;34m==>\x1b[0m Resolving font \x1b[1m{}\x1b[0m...",
+                recipe.name
+            );
+        }
+        let (remote_version, download_url, resolved_sha) = match network::resolve_recipe_info(&recipe) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "\x1b[31mFailed to resolve release for {}: {}\x1b[0m",
+                    recipe.name, e
+                );
+                return 1;
+            }
+        };
+        let local_version =
+            local::get_recipe_local_version(&recipe).unwrap_or_else(|| "Not Installed".to_string());
+        let comparison = version::compare(&local_version, &remote_version);
+        if comparison == VersionComparison::UpToDate && is_managed && !clean {
+            println!(
+                "\x1b[1;34m==>\x1b[0m {} [{}] {} is already installed and current.",
+                recipe.name,
+                local_version,
+                recipe.origin().colored_badge()
+            );
+            continue;
+        } else if comparison == VersionComparison::AheadOfUpstream && !clean {
+            println!(
+                "\x1b[33mNotice:\x1b[0m {} local version [{}] is newer than upstream [{}].",
+                recipe.name, local_version, remote_version
+            );
+        }
+
+        batch.push(installer::BatchInstallTask {
+            name: recipe.name.clone(),
+            package_type: PackageType::Font,
+            font_files: recipe.font_files.clone(),
             local_version: None,
             remote_version,
             download_url,
@@ -1379,6 +1516,7 @@ fn cmd_install(
                 bundle_name: String::new(),
                 suite_dir: None,
                 extra_bundles: Vec::new(),
+                font_files: Vec::new(),
                 local_version: None,
                 remote_version: node.pkg_version,
                 download_url: node.bottle_file.url,
@@ -1469,69 +1607,78 @@ fn cmd_cleanup(app_query: Option<&str>, verbose: bool) -> i32 {
     }
 }
 
-/// `rpm uninstall [--app | --tool] <package>` — safely remove a managed app or CLI tool.
+/// `rpm uninstall [--app | --tool | --font] <package>` — safely remove a managed app, tool, or font.
 fn cmd_uninstall(query: &str, type_filter: Option<PackageType>) -> i32 {
     let recipes = recipe::load_recipes().unwrap_or_default();
     let current_cache = cache::load_cache_or_empty().unwrap_or_else(|_| UpdateCache::new(vec![]));
 
-    // Determine whether query matches managed App, managed Tool, or both
-    let app_match = if type_filter.map_or(true, |t| t == PackageType::App) {
-        recipe::find_recipe_by_type(query, &recipes, PackageType::App)
-            .map(|r| r.name.clone())
-            .filter(|n| cache::was_managed_by_type(n, PackageType::App))
-            .or_else(|| {
-                current_cache
-                    .find_by_type(query, PackageType::App)
-                    .filter(|a| a.managed)
-                    .map(|a| a.name.clone())
-            })
-    } else {
-        None
-    };
-
-    let tool_match = if type_filter.map_or(true, |t| t == PackageType::Tool) {
-        recipe::find_recipe_by_type(query, &recipes, PackageType::Tool)
-            .map(|r| r.name.clone())
-            .filter(|n| cache::was_managed_by_type(n, PackageType::Tool))
-            .or_else(|| {
-                current_cache
-                    .find_by_type(query, PackageType::Tool)
-                    .filter(|a| a.managed)
-                    .map(|a| a.name.clone())
-            })
-    } else {
-        None
-    };
-
-    match (app_match, tool_match) {
-        (Some(_), Some(_)) => {
-            eprintln!("{}", format_disambiguation_error("uninstall", query));
-            1
+    let find_managed_by_type = |pkg_type: PackageType| -> Option<String> {
+        if !type_filter.map_or(true, |t| t == pkg_type) {
+            return None;
         }
-        (None, Some(tool_name)) => match tool_installer::uninstall_tool(&tool_name) {
+        recipe::find_recipe_by_type(query, &recipes, pkg_type)
+            .map(|r| r.name.clone())
+            .filter(|n| cache::was_managed_by_type(n, pkg_type))
+            .or_else(|| {
+                current_cache
+                    .find_by_type(query, pkg_type)
+                    .filter(|a| a.managed)
+                    .map(|a| a.name.clone())
+            })
+    };
+
+    let matches: Vec<(PackageType, String)> = [
+        PackageType::App,
+        PackageType::Tool,
+        PackageType::Font,
+    ]
+    .into_iter()
+    .filter_map(|t| find_managed_by_type(t).map(|name| (t, name)))
+    .collect();
+
+    if matches.len() > 1 {
+        eprintln!("{}", format_disambiguation_error("uninstall", query));
+        return 1;
+    }
+
+    match matches.into_iter().next() {
+        Some((PackageType::Tool, tool_name)) => match tool_installer::uninstall_tool(&tool_name) {
             Ok(_) => 0,
             Err(e) => {
                 eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
                 1
             }
         },
-        (Some(app_name), None) => match installer::uninstall_app(&app_name) {
+        Some((PackageType::Font, font_name)) => match installer::uninstall_font(&font_name) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
                 1
             }
         },
-        (None, None) => {
-            if type_filter == Some(PackageType::Tool) {
-                match tool_installer::uninstall_tool(query) {
-                    Ok(_) => 0,
-                    Err(e) => {
-                        eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
-                        1
-                    }
+        Some((PackageType::App, app_name)) => match installer::uninstall_app(&app_name) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+                1
+            }
+        },
+        None => match type_filter {
+            Some(PackageType::Tool) => match tool_installer::uninstall_tool(query) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+                    1
                 }
-            } else {
+            },
+            Some(PackageType::Font) => match installer::uninstall_font(query) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("\x1b[31muninstall failed:\x1b[0m {}", e);
+                    1
+                }
+            },
+            _ => {
                 let fallback_name = recipe::find_recipe(query, &recipes)
                     .map(|r| r.name.clone())
                     .unwrap_or_else(|| query.to_string());
@@ -1543,7 +1690,7 @@ fn cmd_uninstall(query: &str, type_filter: Option<PackageType>) -> i32 {
                     }
                 }
             }
-        }
+        },
     }
 }
 
@@ -1713,6 +1860,7 @@ fn cmd_update(verbose: bool) -> i32 {
                 // If local_version was read without -X (e.g. "156.0.1"), but this app is managed
                 // and remote_version has a revision suffix matching base local_version (e.g. "156.0.1-1"):
                 let effective_local = if !recipe.is_tool()
+                    && !recipe.is_font()
                     && managed
                     && (remote_version.starts_with(&format!("{}-", local_version))
                         || remote_version.starts_with(&format!("{}_", local_version)))
@@ -1877,6 +2025,12 @@ fn cmd_update(verbose: bool) -> i32 {
                             .installed_files
                             .iter()
                             .any(|f| std::fs::symlink_metadata(tool_prefix.join(f)).is_ok())
+                }
+                PackageType::Font => {
+                    let fonts_dir = paths::fonts_dir();
+                    app.installed_files
+                        .iter()
+                        .any(|f| std::fs::symlink_metadata(fonts_dir.join(f)).is_ok())
                 }
             };
             if app.managed
@@ -2069,7 +2223,12 @@ mod tests {
             parse_package_type_flag(&mk(&["rpm", "install", "--cask", "emacs"])),
             Ok(Some(PackageType::App))
         );
+        assert_eq!(
+            parse_package_type_flag(&mk(&["rpm", "install", "--font", "font-0xproto-nerd-font"])),
+            Ok(Some(PackageType::Font))
+        );
         assert!(parse_package_type_flag(&mk(&["rpm", "install", "--app", "--tool", "emacs"])).is_err());
+        assert!(parse_package_type_flag(&mk(&["rpm", "install", "--font", "--tool", "foo"])).is_err());
     }
 
     #[test]
@@ -2207,6 +2366,7 @@ formula = "emacs"
             suite_dir: None,
             extra_bundles: vec![],
             cli_binaries: vec![],
+            font_files: vec![],
             download_url: "https://example.com/vlc.dmg".to_string(),
             sha256: Some("abc".to_string()),
             conflicts: vec![],
@@ -2336,6 +2496,7 @@ cask = "vlc"
             suite_dir: Some("KiCad".to_string()),
             extra_bundles: vec![],
             cli_binaries: vec![],
+            font_files: vec![],
             download_url: "https://github.com/KiCad/kicad-source-mirror/releases/download/10.0.8/kicad.dmg".to_string(),
             sha256: Some("deadbeef".to_string()),
             conflicts: vec![],
@@ -2366,6 +2527,7 @@ cask = "vlc"
             suite_dir: None,
             extra_bundles: vec!["Helper.app".to_string(), "Aux.app".to_string()],
             cli_binaries: vec![],
+            font_files: vec![],
             download_url: "https://example.com/multi.dmg".to_string(),
             sha256: None,
             conflicts: vec![],
@@ -2411,6 +2573,54 @@ cask = "vlc"
             parse_migrate_scope(&mk(&["rpm", "migrate", "--apps", "--tools"])),
             migrate::MigrateScope::Both
         );
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate", "--fonts"])),
+            migrate::MigrateScope::Fonts
+        );
+        assert_eq!(
+            parse_migrate_scope(&mk(&["rpm", "migrate", "--all"])),
+            migrate::MigrateScope::All
+        );
+    }
+
+    #[test]
+    fn test_generate_cask_recipe_toml_font_roundtrip() {
+        let info = network::HomebrewCaskInfo {
+            token: "font-0xproto-nerd-font".to_string(),
+            name: "0xProto Nerd Font".to_string(),
+            desc: Some("Developer targeted font".to_string()),
+            homepage: Some("https://github.com/ryanoasis/nerd-fonts".to_string()),
+            version: "3.5.1".to_string(),
+            bundle_name: String::new(),
+            suite_dir: None,
+            extra_bundles: vec![],
+            cli_binaries: vec![],
+            font_files: vec![
+                "0xProtoNerdFont-Regular.ttf".to_string(),
+                "0xProtoNerdFont-Bold.ttf".to_string(),
+            ],
+            download_url: "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/0xProto.tar.xz".to_string(),
+            sha256: Some("deadbeef".to_string()),
+            conflicts: vec![],
+            disabled: false,
+            disable_reason: None,
+        };
+
+        for track in [
+            config::HomebrewTrack::Default,
+            config::HomebrewTrack::Upstream,
+        ] {
+            let generated = generate_cask_recipe_toml(&info, track, false);
+            assert!(generated.contains("package_type = \"font\""));
+            assert!(!generated.contains("bundle_name ="));
+            let parsed: recipe::Recipe = toml::from_str(&generated).unwrap();
+            assert!(parsed.is_font());
+            assert_eq!(parsed.package_type, PackageType::Font);
+            assert_eq!(
+                parsed.font_files,
+                vec!["0xProtoNerdFont-Regular.ttf", "0xProtoNerdFont-Bold.ttf"]
+            );
+        }
     }
 
     #[test]
@@ -2436,6 +2646,7 @@ cask = "vlc"
             suite_dir: None,
             extra_bundles: vec![],
             cli_binaries: bins.clone(),
+            font_files: vec![],
             download_url: "https://github.com/microsoft/vscode/releases/download/1.95.0/VSCode-darwin-arm64.zip".to_string(),
             sha256: Some("deadbeef".to_string()),
             conflicts: vec![],
@@ -2573,6 +2784,20 @@ formula = "openssl@4"
 "#,
         )
         .unwrap();
+        let font_rec: recipe::Recipe = toml::from_str(
+            r#"
+name = "0xProto Nerd Font"
+package_type = "font"
+font_files = ["0xProtoNerdFont-Regular.ttf"]
+[source]
+type = "homebrew_cask"
+cask = "font-0xproto-nerd-font"
+[livecheck]
+strategy = "homebrew_cask"
+cask = "font-0xproto-nerd-font"
+"#,
+        )
+        .unwrap();
 
         let cmake_entry = CachedApp {
             name: "cmake".to_string(),
@@ -2607,6 +2832,12 @@ formula = "openssl@4"
                 entry: None,
             },
             InstalledListItem {
+                recipe: &font_rec,
+                local_ver: "3.5.1".to_string(),
+                managed: true,
+                entry: None,
+            },
+            InstalledListItem {
                 recipe: &dep_rec,
                 local_ver: "4.0.0".to_string(),
                 managed: true,
@@ -2615,7 +2846,7 @@ formula = "openssl@4"
         ];
 
         let sections = partition_installed_list(items);
-        assert_eq!(sections.len(), 3);
+        assert_eq!(sections.len(), 4);
         assert_eq!(sections[0].0, "Apps");
         assert_eq!(sections[0].1[0].recipe.name, "Ghostty");
         assert_eq!(sections[1].0, "Tools");
@@ -2627,15 +2858,19 @@ formula = "openssl@4"
                 .collect::<Vec<_>>(),
             vec!["cmake", "git"]
         );
-        assert_eq!(sections[2].0, "Dependencies");
-        assert_eq!(sections[2].1[0].recipe.name, "openssl@4");
+        assert_eq!(sections[2].0, "Fonts");
+        assert_eq!(sections[2].1[0].recipe.name, "0xProto Nerd Font");
+        assert_eq!(sections[3].0, "Dependencies");
+        assert_eq!(sections[3].1[0].recipe.name, "openssl@4");
 
-        let rendered = format_compact_list_output(&sections, 4).join("\n");
-        assert!(rendered.contains("Installed Packages (4):"));
+        let rendered = format_compact_list_output(&sections, 5).join("\n");
+        assert!(rendered.contains("Installed Packages (5):"));
         assert!(rendered.contains("# Apps"));
         assert!(rendered.contains("(1)"));
         assert!(rendered.contains("# Tools"));
         assert!(rendered.contains("(2)"));
+        assert!(rendered.contains("# Fonts"));
+        assert!(rendered.contains("0xProto Nerd Font") && rendered.contains("3.5.1"));
         assert!(rendered.contains("# Dependencies"));
         assert!(rendered.contains("Ghostty") && rendered.contains("["));
         assert!(rendered.contains("1.4.0"));
@@ -2644,7 +2879,7 @@ formula = "openssl@4"
         assert!(rendered.contains("openssl@4") && rendered.contains("4.0.0"));
         assert!(!rendered.contains("(dependency)"));
 
-        // Empty-section omission: only Apps present -> Tools and Dependencies omitted
+        // Empty-section omission: only Apps present -> Tools, Fonts, and Dependencies omitted
         let apps_only = partition_installed_list(vec![InstalledListItem {
             recipe: &app_rec,
             local_ver: "1.4.0".to_string(),

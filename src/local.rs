@@ -268,6 +268,30 @@ pub fn get_recipe_local_version(recipe: &Recipe) -> Option<String> {
         return None;
     }
 
+    if recipe.is_font() {
+        let cache = crate::cache::load_cache_or_empty().ok()?;
+        let entry = cache.find_by_type(&recipe.name, PackageType::Font)?;
+        if !entry.managed
+            || entry.local_version.is_empty()
+            || entry.local_version.eq_ignore_ascii_case("not installed")
+        {
+            return None;
+        }
+        let fonts_dir = crate::paths::fonts_dir();
+        let files_to_check = if entry.installed_files.is_empty() {
+            &recipe.font_files
+        } else {
+            &entry.installed_files
+        };
+        let files_exist = files_to_check
+            .iter()
+            .any(|f| std::fs::symlink_metadata(fonts_dir.join(f)).is_ok());
+        if files_exist {
+            return Some(entry.local_version.clone());
+        }
+        return None;
+    }
+
     if recipe.is_suite() {
         let suite_path = recipe.primary_install_path();
         if !suite_path.exists() {

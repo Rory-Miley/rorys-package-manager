@@ -6,8 +6,7 @@ This file tracks planned features, enhancements, and roadmap items for `rpm`. Wo
 
 ## High Priority
 
-- [ ] **Font Casks & CLI-Only Cask Support (`font-*`, `command_wrapper`, standalone `binary`)**
-  - Support Homebrew font casks (`artifacts[].font`) by installing `.ttf`/`.otf`/`.ttc`/`.woff2` files atomically into `~/Library/Fonts` and adopting/migrating existing Homebrew `font-*` casks cleanly without duplicate font files.
+- [ ] **CLI-Only Cask Support (`command_wrapper`, standalone `binary`)**
   - Support CLI-only Homebrew casks (`artifacts[].binary`, `command_wrapper` scripts) without requiring an `.app` bundle (such as `antigravity-cli`), exposing managed binaries/wrappers under `/opt/rpm/bin/`.
   - **Running-Process Guard on Migration**: Before migrating or replacing a CLI cask or GUI app whose binary/process is currently running, abort that package's migration with a clear notice telling the user it will not migrate while the process is running and to exit the process first before running `rpm migrate`.
 

@@ -12,6 +12,7 @@ pub enum PackageType {
     #[default]
     App,
     Tool,
+    Font,
 }
 
 impl std::fmt::Display for PackageType {
@@ -19,6 +20,7 @@ impl std::fmt::Display for PackageType {
         match self {
             PackageType::App => write!(f, "app"),
             PackageType::Tool => write!(f, "tool"),
+            PackageType::Font => write!(f, "font"),
         }
     }
 }
@@ -46,6 +48,8 @@ pub struct Recipe {
     pub extra_bundles: Vec<String>,
     #[serde(default)]
     pub cli_binaries: Vec<CaskBinary>,
+    #[serde(default)]
+    pub font_files: Vec<String>,
     #[serde(default)]
     pub homepage: Option<String>,
     #[serde(default)]
@@ -190,6 +194,10 @@ impl Recipe {
         self.package_type == PackageType::Tool
     }
 
+    pub fn is_font(&self) -> bool {
+        self.package_type == PackageType::Font
+    }
+
     pub fn is_keg_only(&self) -> bool {
         self.homebrew_formula
             .as_ref()
@@ -230,10 +238,34 @@ impl Recipe {
         PathBuf::from("/Applications").join(&self.name)
     }
 
-    /// Returns all target paths under `/Applications` managed by this recipe (deduplicated).
+    /// Returns all target paths under `/Applications` (for apps) or `fonts_dir()` (for fonts).
     pub fn install_target_paths(&self) -> Vec<PathBuf> {
         if self.is_tool() {
             return Vec::new();
+        }
+        if self.is_font() {
+            let dir = paths::fonts_dir();
+            let mut paths = Vec::new();
+            let mut seen = Vec::<String>::new();
+            for raw in &self.font_files {
+                let trimmed = raw.trim();
+                let is_safe = !trimmed.is_empty()
+                    && !trimmed.contains(['/', '\\'])
+                    && Path::new(trimmed).components().count() == 1
+                    && matches!(
+                        Path::new(trimmed).components().next(),
+                        Some(std::path::Component::Normal(_))
+                    );
+                if !is_safe {
+                    continue;
+                }
+                let lower = trimmed.to_lowercase();
+                if !seen.contains(&lower) {
+                    seen.push(lower);
+                    paths.push(dir.join(trimmed));
+                }
+            }
+            return paths;
         }
         let mut paths = Vec::new();
         let mut seen = Vec::<String>::new();
@@ -445,18 +477,21 @@ pub fn remove_homebrew_recipe(recipe: &Recipe) -> bool {
                 return true;
             }
         }
-        let sub = match recipe.package_type {
-            PackageType::App => "cask",
-            PackageType::Tool => "formula",
+        let subs: &[&str] = match recipe.package_type {
+            PackageType::App => &["cask"],
+            PackageType::Tool => &["formula"],
+            PackageType::Font => &["font", "cask"],
         };
-        for candidate in std::iter::once(&recipe.name).chain(recipe.aliases.iter()) {
-            let hb_path = paths::recipes_dir()
-                .join("homebrew")
-                .join(sub)
-                .join(format!("{}.toml", candidate.to_lowercase()));
-            if hb_path.exists() {
-                let _ = fs::remove_file(&hb_path);
-                return true;
+        for sub in subs {
+            for candidate in std::iter::once(&recipe.name).chain(recipe.aliases.iter()) {
+                let hb_path = paths::recipes_dir()
+                    .join("homebrew")
+                    .join(sub)
+                    .join(format!("{}.toml", candidate.to_lowercase()));
+                if hb_path.exists() {
+                    let _ = fs::remove_file(&hb_path);
+                    return true;
+                }
             }
         }
     }
@@ -949,6 +984,43 @@ mod tests {
             SourceConfig::GithubRelease { ref locator, .. } if locator == "balena-io/etcher"
         ));
         assert!(matches!(recipe.livecheck, LivecheckConfig::GithubLatestRelease));
+    }
+
+    #[test]
+    fn test_parse_font_recipe() {
+        let content = r#"
+            name = "0xProto Nerd Font"
+            package_type = "font"
+            aliases = ["font-0xproto-nerd-font"]
+            font_files = ["0xProtoNerdFont-Regular.ttf", "0xProtoNerdFont-Bold.ttf"]
+            origin = "homebrew"
+            track = "verified"
+
+            [source]
+            type = "homebrew_cask"
+            cask = "font-0xproto-nerd-font"
+
+            [livecheck]
+            strategy = "homebrew_cask"
+            cask = "font-0xproto-nerd-font"
+        "#;
+        let rec: Recipe = toml::from_str(content).unwrap();
+        assert!(rec.is_font());
+        assert!(!rec.is_tool());
+        assert_eq!(rec.package_type, PackageType::Font);
+        assert_eq!(
+            rec.font_files,
+            vec!["0xProtoNerdFont-Regular.ttf", "0xProtoNerdFont-Bold.ttf"]
+        );
+        assert_eq!(
+            rec.origin(),
+            RecipeOrigin::Homebrew {
+                track: "verified".to_string()
+            }
+        );
+        let targets = rec.install_target_paths();
+        assert_eq!(targets.len(), 2);
+        assert!(targets[0].ends_with("0xProtoNerdFont-Regular.ttf"));
     }
 }
 

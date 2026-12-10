@@ -1085,6 +1085,7 @@ pub fn check_preflight_file_collisions(
                 let owner_kind = match owner.package_type {
                     PackageType::Tool => "tool",
                     PackageType::App => "app",
+                    PackageType::Font => "font",
                 };
                 return Err(format!(
                     "File collision: '{}' is already owned by rpm-managed {} '{}'.",

@@ -509,7 +509,7 @@ pub fn sync_native_recipes_from_github(recipes_dir: &Path, verbose: bool) -> usi
     };
 
     let mut synced = 0usize;
-    for sub in ["app", "tool"] {
+    for sub in ["app", "tool", "font"] {
         let api_url = format!(
             "https://api.github.com/repos/{}/{}/contents/recipes/rpm/{}",
             REPO_OWNER, REPO_NAME, sub

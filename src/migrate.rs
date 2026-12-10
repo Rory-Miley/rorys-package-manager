@@ -22,7 +22,9 @@ pub enum MigrateScope {
     Prompt,
     Apps,
     Tools,
+    Fonts,
     Both,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +66,22 @@ struct DiscoveredGuiArtifacts {
     primary_name: String,
     extra_bundles: Vec<String>,
     is_suite: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MigrableFont {
+    pub token: String,
+    pub caskroom_path: PathBuf,
+    pub caskroom_version: String,
+    pub font_files: Vec<String>,
+    pub already_managed: bool,
+    pub native_recipe_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FontDiscoveryResult {
+    pub eligible: Vec<MigrableFont>,
+    pub skipped: Vec<SkippedCask>,
 }
 
 #[derive(Debug, Clone)]
@@ -334,10 +352,17 @@ pub fn discover_homebrew_casks(
         };
 
         let Some(artifacts) = find_gui_artifacts_in_version_dir(&ver_dir, applications_dir) else {
-            result.skipped.push(SkippedCask {
-                token,
-                reason: "Not a GUI .app or app-suite cask (font, pkg, or CLI cask)".to_string(),
-            });
+            let (found_fonts, missing_fonts) =
+                find_font_artifacts_in_version_dir(&ver_dir, &paths::fonts_dir());
+            let reason = if token.starts_with("font-")
+                || !found_fonts.is_empty()
+                || !missing_fonts.is_empty()
+            {
+                "Font cask (use 'rpm migrate --fonts' to migrate fonts)".to_string()
+            } else {
+                "Not a GUI .app or app-suite cask (pkg or CLI cask)".to_string()
+            };
+            result.skipped.push(SkippedCask { token, reason });
             continue;
         };
 
@@ -449,6 +474,527 @@ pub fn discover_homebrew_casks(
     result.eligible.sort_by(|a, b| a.token.cmp(&b.token));
     result.skipped.sort_by(|a, b| a.token.cmp(&b.token));
     Ok(result)
+}
+
+fn collect_font_symlinks_in_dir(
+    dir: &Path,
+    fonts_dir: &Path,
+    fonts_canonical: Option<&Path>,
+    valid_files: &mut Vec<String>,
+    invalid_files: &mut Vec<String>,
+    depth: usize,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut sorted: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    sorted.sort();
+    for p in sorted {
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let Ok(raw_target) = fs::read_link(&p) else {
+                continue;
+            };
+            let target = if raw_target.is_absolute() {
+                raw_target
+            } else {
+                dir.join(raw_target)
+            };
+            let parent_matches = target
+                .parent()
+                .map(|par| {
+                    par == fonts_dir
+                        || match (fs::canonicalize(par).ok(), fonts_canonical) {
+                            (Some(a), Some(b)) => a.as_path() == b,
+                            _ => false,
+                        }
+                })
+                .unwrap_or(false);
+            if !parent_matches {
+                continue;
+            }
+            let target_name = target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&fname)
+                .to_string();
+            if !installer::is_font_filename(&target_name) {
+                continue;
+            }
+            let in_fonts = fonts_dir.join(&target_name);
+            let is_real_file = fs::symlink_metadata(&in_fonts)
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false);
+            if is_real_file {
+                if !valid_files
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&target_name))
+                {
+                    valid_files.push(target_name);
+                }
+            } else if !invalid_files
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&target_name))
+            {
+                invalid_files.push(target_name);
+            }
+        } else if meta.is_dir() && depth < 1 {
+            collect_font_symlinks_in_dir(
+                &p,
+                fonts_dir,
+                fonts_canonical,
+                valid_files,
+                invalid_files,
+                depth + 1,
+            );
+        }
+    }
+}
+
+/// Discovers installed font basenames inside `<caskroom>/<token>/<ver>/` whose symlink targets
+/// live in `fonts_dir`. Returns `(valid_regular_files, missing_or_unsafe_files)`.
+pub fn find_font_artifacts_in_version_dir(
+    ver_dir: &Path,
+    fonts_dir: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let fonts_canonical = fs::canonicalize(fonts_dir).ok();
+    let mut valid = Vec::new();
+    let mut invalid = Vec::new();
+    collect_font_symlinks_in_dir(
+        ver_dir,
+        fonts_dir,
+        fonts_canonical.as_deref(),
+        &mut valid,
+        &mut invalid,
+        0,
+    );
+    (valid, invalid)
+}
+
+/// Scans `caskroom_dir` and discovers Homebrew font casks installed under `fonts_dir`.
+pub fn discover_homebrew_fonts(
+    caskroom_dir: &Path,
+    fonts_dir: &Path,
+    existing_recipes: &[Recipe],
+    cache: &UpdateCache,
+) -> Result<FontDiscoveryResult, String> {
+    if !caskroom_dir.is_dir() {
+        return Err(format!(
+            "Homebrew Caskroom directory not found at {}",
+            caskroom_dir.display()
+        ));
+    }
+
+    let entries = fs::read_dir(caskroom_dir).map_err(|e| {
+        format!(
+            "Failed to read Homebrew Caskroom {}: {}",
+            caskroom_dir.display(),
+            e
+        )
+    })?;
+
+    let mut result = FontDiscoveryResult::default();
+    for entry in entries.flatten() {
+        let token = entry.file_name().to_string_lossy().to_string();
+        if token.starts_with('.') {
+            continue;
+        }
+        let token_dir = entry.path();
+        if !token_dir.is_dir() {
+            continue;
+        }
+        let Some((caskroom_version, ver_dir)) = find_latest_version_dir(&token_dir) else {
+            continue;
+        };
+
+        let (valid_files, invalid_files) = find_font_artifacts_in_version_dir(&ver_dir, fonts_dir);
+        if valid_files.is_empty() && invalid_files.is_empty() {
+            continue;
+        }
+        if !invalid_files.is_empty() {
+            result.skipped.push(SkippedCask {
+                token,
+                reason: format!(
+                    "Font file(s) missing or unsafe symlink in {}: {}",
+                    fonts_dir.display(),
+                    invalid_files.join(", ")
+                ),
+            });
+            continue;
+        }
+
+        let native_recipe_name = existing_recipes
+            .iter()
+            .find(|r| {
+                r.package_type == PackageType::Font
+                    && matches!(r.origin(), RecipeOrigin::Rpm)
+                    && r.matches(&token)
+            })
+            .map(|r| r.name.clone());
+
+        let already_managed = [native_recipe_name.as_deref(), Some(token.as_str())]
+            .into_iter()
+            .flatten()
+            .any(|cand| {
+                cache
+                    .find_by_type(cand, PackageType::Font)
+                    .map(|c| c.managed)
+                    .unwrap_or(false)
+            });
+
+        result.eligible.push(MigrableFont {
+            token,
+            caskroom_path: token_dir,
+            caskroom_version,
+            font_files: valid_files,
+            already_managed,
+            native_recipe_name,
+        });
+    }
+
+    result.eligible.sort_by(|a, b| a.token.cmp(&b.token));
+    result.skipped.sort_by(|a, b| a.token.cmp(&b.token));
+    Ok(result)
+}
+
+/// Zero-copy adoption of a Homebrew font cask into `rpm` without modifying files in `fonts_dir`.
+#[allow(clippy::too_many_arguments)]
+pub fn migrate_font_in_dirs(
+    font: &MigrableFont,
+    cask_info: Option<&HomebrewCaskInfo>,
+    native_recipe: Option<&Recipe>,
+    track: HomebrewTrack,
+    recipes_dir: &Path,
+    fonts_dir: &Path,
+    cache: &mut UpdateCache,
+    dry_run: bool,
+) -> Result<String, String> {
+    if font.font_files.is_empty() {
+        return Err(format!("No font files found for '{}'", font.token));
+    }
+    for fname in &font.font_files {
+        let p = fonts_dir.join(fname);
+        let meta = fs::symlink_metadata(&p).map_err(|_| {
+            format!(
+                "Font file {} no longer exists; aborting migration for '{}'.",
+                p.display(),
+                font.token
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "Font file {} is a symlink or non-regular file; refusing to disown '{}'.",
+                p.display(),
+                font.token
+            ));
+        }
+    }
+
+    let (canonical_name, remote_version, download_url, sha256) = if let Some(nat) = native_recipe {
+        let (r_ver, d_url, r_sha) = network::resolve_recipe_info(nat).unwrap_or_else(|_| {
+            (
+                font.caskroom_version.clone(),
+                String::new(),
+                nat.sha256.clone(),
+            )
+        });
+        (nat.name.clone(), r_ver, d_url, r_sha)
+    } else {
+        let mut info = cask_info.cloned().ok_or_else(|| {
+            format!(
+                "Could not fetch metadata for '{}' from Homebrew Cask API (no local receipt JSON either); leaving Caskroom untouched.",
+                font.token
+            )
+        })?;
+        info.bundle_name.clear();
+        info.suite_dir = None;
+        info.extra_bundles.clear();
+        if info.font_files.is_empty() {
+            info.font_files = font.font_files.clone();
+        }
+        let toml_content = cli::generate_cask_recipe_toml(&info, track, false);
+        if !dry_run {
+            let font_recipe_dir = recipes_dir.join("homebrew").join("font");
+            fs::create_dir_all(&font_recipe_dir).map_err(|e| {
+                format!(
+                    "Failed to create recipe dir {}: {}",
+                    font_recipe_dir.display(),
+                    e
+                )
+            })?;
+            let recipe_path = font_recipe_dir.join(format!("{}.toml", info.token));
+            fs::write(&recipe_path, &toml_content).map_err(|e| {
+                format!(
+                    "Failed to write recipe {}: {}",
+                    recipe_path.display(),
+                    e
+                )
+            })?;
+        }
+        (info.name, info.version, info.download_url, info.sha256)
+    };
+
+    let update_available = if remote_version.is_empty() {
+        false
+    } else {
+        version::compare(&font.caskroom_version, &remote_version) == VersionComparison::UpdateAvailable
+    };
+
+    if !dry_run {
+        cache.upsert_by_type(CachedApp {
+            name: canonical_name.clone(),
+            package_type: PackageType::Font,
+            local_version: font.caskroom_version.clone(),
+            remote_version,
+            download_url,
+            update_available,
+            managed: true,
+            sha256,
+            installed_files: font.font_files.clone(),
+            ..Default::default()
+        });
+
+        if font.caskroom_path.exists() {
+            fs::remove_dir_all(&font.caskroom_path).map_err(|e| {
+                format!(
+                    "Adopted '{}' into rpm cache, but failed removing Homebrew Caskroom record {}: {}",
+                    font.token,
+                    font.caskroom_path.display(),
+                    e
+                )
+            })?;
+        }
+    }
+
+    Ok(canonical_name)
+}
+
+fn fetch_cask_info_for_migration(
+    token: &str,
+    caskroom_path: &Path,
+    verbose: bool,
+) -> (Option<HomebrewCaskInfo>, bool) {
+    match network::try_fetch_homebrew_cask_info(token) {
+        Ok(Some(info)) => (Some(info), false),
+        Ok(None) => (load_local_cask_metadata(caskroom_path, token), true),
+        Err(e) => {
+            if verbose {
+                eprintln!(
+                    "  \x1b[90m(API lookup failed for {}: {}; checking local metadata)\x1b[0m",
+                    token, e
+                );
+            }
+            (load_local_cask_metadata(caskroom_path, token), false)
+        }
+    }
+}
+
+/// Interactive `rpm migrate --fonts` entrypoint for Homebrew font casks.
+pub fn run_homebrew_font_migration(
+    verbose: bool,
+    dry_run: bool,
+    track_override: Option<HomebrewTrack>,
+) -> i32 {
+    run_homebrew_font_migration_inner(verbose, dry_run, track_override, dry_run)
+}
+
+fn run_homebrew_font_migration_inner(
+    verbose: bool,
+    dry_run: bool,
+    track_override: Option<HomebrewTrack>,
+    print_dry_banner: bool,
+) -> i32 {
+    let Some(caskroom_dir) = detect_caskroom_dir() else {
+        println!("\x1b[1;34m==>\x1b[0m No Homebrew Caskroom directory found (/opt/homebrew/Caskroom or /usr/local/Caskroom).");
+        return 0;
+    };
+
+    if print_dry_banner {
+        println!("\x1b[33m[Dry Run]\x1b[0m No files, recipes, cache, or Caskroom records will be modified.\n");
+    }
+
+    let existing_recipes = recipe::load_recipes().unwrap_or_default();
+    let mut cache = match cache::load_cache_or_empty() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("\x1b[31mFailed to load cache:\x1b[0m {}", e);
+            return 1;
+        }
+    };
+
+    let fonts_dir = paths::fonts_dir();
+    let discovery = match discover_homebrew_fonts(&caskroom_dir, &fonts_dir, &existing_recipes, &cache) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("\x1b[31mDiscovery failed:\x1b[0m {}", e);
+            return 1;
+        }
+    };
+
+    if discovery.eligible.is_empty() {
+        println!(
+            "\x1b[1;34m==>\x1b[0m No eligible Homebrew font casks found in {}.",
+            caskroom_dir.display()
+        );
+        if verbose && !discovery.skipped.is_empty() {
+            println!("    Skipped ({}):", discovery.skipped.len());
+            for s in &discovery.skipped {
+                println!("      • {} — {}", s.token, s.reason);
+            }
+        }
+        return 0;
+    }
+
+    println!(
+        "\x1b[1;34m==>\x1b[0m \x1b[1mDiscovered {} Homebrew-managed font(s) in {}:\x1b[0m",
+        discovery.eligible.len(),
+        caskroom_dir.display()
+    );
+    for (idx, f) in discovery.eligible.iter().enumerate() {
+        let mut tags = Vec::new();
+        if let Some(ref nat) = f.native_recipe_name {
+            tags.push(format!("native recipe: {}", nat));
+        }
+        if f.already_managed {
+            tags.push("already managed".to_string());
+        }
+        let suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" \x1b[90m[{}]\x1b[0m", tags.join(", "))
+        };
+        println!(
+            "  [{:>2}] \x1b[1m{}\x1b[0m [\x1b[32m{}\x1b[0m] — \x1b[36m{} font file(s)\x1b[0m{}",
+            idx + 1,
+            f.token,
+            f.caskroom_version,
+            f.font_files.len(),
+            suffix
+        );
+    }
+
+    if !discovery.skipped.is_empty() && verbose {
+        println!("\n  \x1b[90mSkipped {} font cask(s):\x1b[0m", discovery.skipped.len());
+        for s in &discovery.skipped {
+            println!("    \x1b[90m• {} — {}\x1b[0m", s.token, s.reason);
+        }
+    }
+
+    print!("\nSelect fonts to migrate (e.g. 1, 3-5, 'all', or 'q' to cancel): ");
+    let _ = std::io::stdout().flush();
+    let mut selection_raw = String::new();
+    if std::io::stdin().read_line(&mut selection_raw).is_err() {
+        eprintln!("\x1b[31mFailed to read selection input.\x1b[0m");
+        return 1;
+    }
+
+    let indices = match parse_selection_input(&selection_raw, discovery.eligible.len()) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("\x1b[31mError:\x1b[0m {}", e);
+            return 1;
+        }
+    };
+
+    if indices.is_empty() {
+        println!("Migration cancelled.");
+        return 0;
+    }
+
+    let effective_track = track_override.unwrap_or_else(|| {
+        let cfg = config::Config::load_or_default();
+        match cfg.homebrew.track {
+            HomebrewTrack::Request => cli::prompt_user_for_track("migrated Homebrew fonts"),
+            other => other,
+        }
+    });
+
+    let recipes_dir = paths::recipes_dir();
+    let mut outcome = MigrationOutcome {
+        dry_run,
+        ..Default::default()
+    };
+
+    println!();
+    for idx in indices {
+        let font = &discovery.eligible[idx];
+        let native_recipe = font.native_recipe_name.as_deref().and_then(|nat_name| {
+            existing_recipes
+                .iter()
+                .find(|r| r.package_type == PackageType::Font && r.name == nat_name)
+        });
+
+        let (cask_info, api_returned_404) = if native_recipe.is_some() {
+            (None, false)
+        } else {
+            fetch_cask_info_for_migration(&font.token, &font.caskroom_path, verbose)
+        };
+
+        let cask_track = cask_info
+            .as_ref()
+            .map(|info| {
+                select_migration_track(effective_track, api_returned_404, &info.download_url)
+            })
+            .unwrap_or(effective_track);
+
+        match migrate_font_in_dirs(
+            font,
+            cask_info.as_ref(),
+            native_recipe,
+            cask_track,
+            &recipes_dir,
+            &fonts_dir,
+            &mut cache,
+            dry_run,
+        ) {
+            Ok(name) => {
+                if !dry_run {
+                    if let Err(e) = cache::save_cache(&cache) {
+                        outcome.failed.push((font.token.clone(), e));
+                        continue;
+                    }
+                }
+                println!(
+                    "  \x1b[32m✓\x1b[0m {} \x1b[1m{}\x1b[0m [{}]",
+                    if dry_run { "Would migrate" } else { "Migrated" },
+                    name,
+                    font.caskroom_version
+                );
+                outcome.migrated.push(name);
+            }
+            Err(e) => {
+                println!("  \x1b[31m✗\x1b[0m {}: {}", font.token, e);
+                outcome.failed.push((font.token.clone(), e));
+            }
+        }
+    }
+
+    println!();
+    if outcome.dry_run {
+        println!(
+            "\x1b[1;34m==>\x1b[0m Dry run complete: {} font(s) ready to migrate, {} error(s).",
+            outcome.migrated.len(),
+            outcome.failed.len()
+        );
+    } else {
+        println!(
+            "\x1b[1;34m==>\x1b[0m \x1b[32mMigrated {} font(s)\x1b[0m ({} error(s)). Run \x1b[1m{} list\x1b[0m or \x1b[1m{} update\x1b[0m to verify.",
+            outcome.migrated.len(),
+            outcome.failed.len(),
+            paths::runner_cmd(),
+            paths::runner_cmd()
+        );
+    }
+
+    if outcome.failed.is_empty() { 0 } else { 1 }
 }
 
 /// Parses an interactive selection string like `"1, 3-5"`, `"all"`, or `"q"` into 0-based indices.
@@ -1190,25 +1736,7 @@ fn run_homebrew_app_migration_inner(
         let (cask_info, api_returned_404) = if native_recipe.is_some() {
             (None, false)
         } else {
-            match network::try_fetch_homebrew_cask_info(&cask.token) {
-                Ok(Some(info)) => (Some(info), false),
-                Ok(None) => (
-                    load_local_cask_metadata(&cask.caskroom_path, &cask.token),
-                    true,
-                ),
-                Err(e) => {
-                    if verbose {
-                        eprintln!(
-                            "  \x1b[90m(API lookup failed for {}: {}; checking local metadata)\x1b[0m",
-                            cask.token, e
-                        );
-                    }
-                    (
-                        load_local_cask_metadata(&cask.caskroom_path, &cask.token),
-                        false,
-                    )
-                }
-            }
+            fetch_cask_info_for_migration(&cask.token, &cask.caskroom_path, verbose)
         };
 
         let cask_track = cask_info
@@ -2293,6 +2821,7 @@ fn run_homebrew_formula_migration_inner(
                 bundle_name: String::new(),
                 suite_dir: None,
                 extra_bundles: Vec::new(),
+                font_files: Vec::new(),
                 local_version: existing_cache.filter(|e| e.managed).map(|e| e.local_version),
                 remote_version: node.pkg_version.clone(),
                 download_url: node.bottle_file.url.clone(),
@@ -2521,6 +3050,7 @@ pub fn run_homebrew_migration(
     match scope {
         MigrateScope::Apps => run_homebrew_app_migration(verbose, dry_run, track_override),
         MigrateScope::Tools => run_homebrew_formula_migration(verbose, dry_run, force_quarantine_strip),
+        MigrateScope::Fonts => run_homebrew_font_migration(verbose, dry_run, track_override),
         MigrateScope::Both => {
             if dry_run {
                 println!("\x1b[33m[Dry Run]\x1b[0m No files, recipes, cache, or Homebrew records will be modified.\n");
@@ -2530,6 +3060,24 @@ pub fn run_homebrew_migration(
             let rc2 =
                 run_homebrew_formula_migration_inner(verbose, dry_run, force_quarantine_strip, false);
             if rc1 != 0 { rc1 } else { rc2 }
+        }
+        MigrateScope::All => {
+            if dry_run {
+                println!("\x1b[33m[Dry Run]\x1b[0m No files, recipes, cache, or Homebrew records will be modified.\n");
+            }
+            let rc1 = run_homebrew_app_migration_inner(verbose, dry_run, track_override, false);
+            println!();
+            let rc2 =
+                run_homebrew_formula_migration_inner(verbose, dry_run, force_quarantine_strip, false);
+            println!();
+            let rc3 = run_homebrew_font_migration_inner(verbose, dry_run, track_override, false);
+            if rc1 != 0 {
+                rc1
+            } else if rc2 != 0 {
+                rc2
+            } else {
+                rc3
+            }
         }
         MigrateScope::Prompt => {
             let cache = cache::load_cache_or_empty().unwrap_or_else(|_| UpdateCache::new(vec![]));
@@ -2548,8 +3096,16 @@ pub fn run_homebrew_migration(
                 })
                 .map(|d| d.eligible.len())
                 .unwrap_or(0);
+            let font_count = detect_caskroom_dir()
+                .and_then(|cr| {
+                    discover_homebrew_fonts(&cr, &paths::fonts_dir(), &existing_recipes, &cache).ok()
+                })
+                .map(|d| d.eligible.len())
+                .unwrap_or(0);
 
-            if cask_count == 0 && tool_count == 0
+            if cask_count == 0
+                && tool_count == 0
+                && font_count == 0
                 && detect_caskroom_dir().is_none()
                 && detect_cellar_dir().is_none()
             {
@@ -2563,9 +3119,10 @@ pub fn run_homebrew_migration(
             println!("\x1b[1;34m==>\x1b[0m \x1b[1mWhat would you like to migrate from Homebrew?\x1b[0m");
             println!("  [1] GUI Apps ({} found)", cask_count);
             println!("  [2] CLI Tools ({} found)", tool_count);
-            println!("  [3] Both (Apps first, then CLI Tools)");
+            println!("  [3] Fonts ({} found)", font_count);
+            println!("  [4] All (Apps, CLI Tools, and Fonts)");
             println!("  [q] Cancel");
-            print!("Choose [1/2/3/q]: ");
+            print!("Choose [1/2/3/4/q]: ");
             let _ = std::io::stdout().flush();
 
             let mut choice = String::new();
@@ -2581,7 +3138,10 @@ pub fn run_homebrew_migration(
                 "2" | "tool" | "tools" | "formula" | "formulae" => {
                     run_homebrew_formula_migration_inner(verbose, dry_run, force_quarantine_strip, false)
                 }
-                "3" | "both" | "all" => {
+                "3" | "font" | "fonts" => {
+                    run_homebrew_font_migration_inner(verbose, dry_run, track_override, false)
+                }
+                "4" | "all" | "both" => {
                     let rc1 =
                         run_homebrew_app_migration_inner(verbose, dry_run, track_override, false);
                     println!();
@@ -2591,14 +3151,26 @@ pub fn run_homebrew_migration(
                         force_quarantine_strip,
                         false,
                     );
-                    if rc1 != 0 { rc1 } else { rc2 }
+                    println!();
+                    let rc3 =
+                        run_homebrew_font_migration_inner(verbose, dry_run, track_override, false);
+                    if rc1 != 0 {
+                        rc1
+                    } else if rc2 != 0 {
+                        rc2
+                    } else {
+                        rc3
+                    }
                 }
                 "" | "q" | "quit" | "c" | "cancel" => {
                     println!("Migration cancelled.");
                     0
                 }
                 other => {
-                    eprintln!("\x1b[31mInvalid choice '{}'.\x1b[0m Expected 1, 2, 3, or q.", other);
+                    eprintln!(
+                        "\x1b[31mInvalid choice '{}'.\x1b[0m Expected 1, 2, 3, 4, or q.",
+                        other
+                    );
                     1
                 }
             }
@@ -2638,6 +3210,7 @@ mod tests {
             suite_dir: None,
             extra_bundles: vec![],
             cli_binaries: vec![],
+            font_files: vec![],
             download_url: "https://example.com/app.dmg".to_string(),
             sha256: Some("abc123".to_string()),
             conflicts: vec![],
@@ -3480,5 +4053,97 @@ strategy = "github_latest_release"
             ),
             HomebrewTrack::Default
         );
+    }
+
+    #[test]
+    fn test_discover_and_migrate_font_cask_adopts_without_touching_fonts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let caskroom = tmp.path().join("Caskroom");
+        let fonts_dir = tmp.path().join("Fonts");
+        let recipes_dir = tmp.path().join("recipes");
+        let ver_dir = caskroom.join("font-0xproto-nerd-font/3.5.1");
+        fs::create_dir_all(&ver_dir).unwrap();
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::create_dir_all(&recipes_dir).unwrap();
+
+        let reg = fonts_dir.join("0xProtoNerdFont-Regular.ttf");
+        let bold = fonts_dir.join("0xProtoNerdFont-Bold.ttf");
+        fs::write(&reg, b"reg-bytes").unwrap();
+        fs::write(&bold, b"bold-bytes").unwrap();
+        symlink(&reg, ver_dir.join("0xProtoNerdFont-Regular.ttf")).unwrap();
+        symlink(&bold, ver_dir.join("0xProtoNerdFont-Bold.ttf")).unwrap();
+
+        let mut cache = UpdateCache::new(vec![]);
+        let disc = discover_homebrew_fonts(&caskroom, &fonts_dir, &[], &cache).unwrap();
+        assert_eq!(disc.eligible.len(), 1);
+        assert_eq!(disc.eligible[0].token, "font-0xproto-nerd-font");
+        assert_eq!(
+            disc.eligible[0].font_files,
+            vec!["0xProtoNerdFont-Bold.ttf", "0xProtoNerdFont-Regular.ttf"]
+        );
+
+        // Also ensure discover_homebrew_casks skips it with a font hint
+        let apps_dir = tmp.path().join("Applications");
+        fs::create_dir_all(&apps_dir).unwrap();
+        let app_disc = discover_homebrew_casks(&caskroom, &apps_dir, &[], &cache).unwrap();
+        assert!(app_disc.eligible.is_empty());
+        assert_eq!(app_disc.skipped.len(), 1);
+        assert!(app_disc.skipped[0].reason.contains("--fonts"));
+
+        let mut info = make_cask_info(
+            "font-0xproto-nerd-font",
+            "0xProto Nerd Font",
+            "",
+            "3.5.1",
+        );
+        info.font_files = disc.eligible[0].font_files.clone();
+        info.download_url =
+            "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/0xProto.tar.xz"
+                .to_string();
+
+        // Dry run modifies nothing
+        migrate_font_in_dirs(
+            &disc.eligible[0],
+            Some(&info),
+            None,
+            HomebrewTrack::Default,
+            &recipes_dir,
+            &fonts_dir,
+            &mut cache,
+            true,
+        )
+        .unwrap();
+        assert!(caskroom.join("font-0xproto-nerd-font").exists());
+        assert!(!recipes_dir.join("homebrew/font/font-0xproto-nerd-font.toml").exists());
+
+        // Real migration adopts into cache, writes recipe, removes Caskroom entry, preserves fonts
+        let migrated_name = migrate_font_in_dirs(
+            &disc.eligible[0],
+            Some(&info),
+            None,
+            HomebrewTrack::Default,
+            &recipes_dir,
+            &fonts_dir,
+            &mut cache,
+            false,
+        )
+        .unwrap();
+        assert_eq!(migrated_name, "0xProto Nerd Font");
+        assert!(!caskroom.join("font-0xproto-nerd-font").exists());
+        assert_eq!(fs::read(&reg).unwrap(), b"reg-bytes");
+        assert_eq!(fs::read(&bold).unwrap(), b"bold-bytes");
+
+        let recipe_toml =
+            fs::read_to_string(recipes_dir.join("homebrew/font/font-0xproto-nerd-font.toml"))
+                .unwrap();
+        let parsed: Recipe = toml::from_str(&recipe_toml).unwrap();
+        assert_eq!(parsed.package_type, PackageType::Font);
+        assert_eq!(parsed.font_files, disc.eligible[0].font_files);
+
+        let entry = cache
+            .find_by_type("0xProto Nerd Font", PackageType::Font)
+            .unwrap();
+        assert!(entry.managed);
+        assert_eq!(entry.installed_files, disc.eligible[0].font_files);
     }
 }

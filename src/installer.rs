@@ -73,6 +73,7 @@ pub struct BatchInstallTask {
     pub bundle_name: String,
     pub suite_dir: Option<String>,
     pub extra_bundles: Vec<String>,
+    pub font_files: Vec<String>,
     pub local_version: Option<String>,
     pub remote_version: String,
     pub download_url: String,
@@ -94,6 +95,7 @@ impl Default for BatchInstallTask {
             bundle_name: String::new(),
             suite_dir: None,
             extra_bundles: Vec::new(),
+            font_files: Vec::new(),
             local_version: None,
             remote_version: String::new(),
             download_url: String::new(),
@@ -277,6 +279,7 @@ pub fn upgrade_pending(
                     bundle_name: String::new(),
                     suite_dir: None,
                     extra_bundles: Vec::new(),
+                    font_files: Vec::new(),
                     local_version: existing.filter(|e| e.managed).map(|e| e.local_version.clone()),
                     remote_version: node.pkg_version,
                     download_url: node.bottle_file.url,
@@ -296,6 +299,41 @@ pub fn upgrade_pending(
                     patch_binary_prefixes: false,
                 });
             }
+            continue;
+        }
+
+        if app.package_type == PackageType::Font {
+            let matching_recipe =
+                recipe::find_recipe_by_type(&app.name, &recipes, PackageType::Font)
+                    .or_else(|| recipe::find_recipe(&app.name, &recipes));
+            let font_files = matching_recipe
+                .map(|r| r.font_files.clone())
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| app.installed_files.clone());
+            let quarantine_strip = matching_recipe
+                .map(|r| r.quarantine_strip)
+                .unwrap_or(true)
+                || force_quarantine_strip;
+            let expected_sha256 = matching_recipe
+                .and_then(|r| r.sha256.clone())
+                .or_else(|| app.sha256.clone());
+            let origin_badge = matching_recipe
+                .map(|r| format!(" {}", r.origin().colored_badge()))
+                .unwrap_or_default();
+
+            tasks.push(BatchInstallTask {
+                name: app.name.clone(),
+                package_type: PackageType::Font,
+                font_files,
+                local_version: Some(app.local_version.clone()),
+                remote_version: app.remote_version.clone(),
+                download_url: app.download_url.clone(),
+                expected_sha256,
+                quarantine_strip,
+                origin_badge,
+                recipe: matching_recipe.cloned(),
+                ..Default::default()
+            });
             continue;
         }
 
@@ -473,7 +511,7 @@ pub fn execute_batch_pipeline(
 
     ensure_staging()?;
 
-    // Pre-flight unmanaged check for all app tasks
+    // Pre-flight unmanaged check for all app and font tasks
     for task in tasks {
         if task.download_url.is_empty() {
             return Err(format!("No download URL provided for '{}'", task.name));
@@ -486,6 +524,10 @@ pub fn execute_batch_pipeline(
             .as_ref()
             .and_then(|r| r.aliases.first().map(|s| s.as_str()))
             .unwrap_or(&task.name);
+        if task.package_type == PackageType::Font {
+            check_unmanaged_font_targets(&task.name, alias, &task.font_files)?;
+            continue;
+        }
         let targets = task.target_paths();
         check_unmanaged_app_targets(&task.name, alias, &targets, &[&task.bundle_name])?;
     }
@@ -651,6 +693,66 @@ pub fn execute_batch_pipeline(
                         }
                     }
                 }
+                PackageType::Font => {
+                    let est = estimate_archive_uncompressed_size(&archive_path);
+                    let mut install_progress =
+                        InstallProgress::with_tree(est, bar_indent, Some(&mut transcript));
+                    let key = sanitize(&format!("{}-{}", task.name, task.remote_version));
+                    let extract_res =
+                        extract_font_sources(&archive_path, &key, &task.font_files);
+                    let res = match extract_res {
+                        Ok((sources, cleanup_dir, mounted_vol)) => {
+                            let current_cache = cache::load_cache_or_empty()
+                                .unwrap_or_else(|_| UpdateCache::new(vec![]));
+                            let prev_files = current_cache
+                                .find_by_type(&task.name, PackageType::Font)
+                                .map(|a| a.installed_files.clone())
+                                .unwrap_or_default();
+                            let install_outcome = install_font_files_atomic(
+                                &sources,
+                                &task.name,
+                                &prev_files,
+                                task.quarantine_strip,
+                                &paths::fonts_dir(),
+                                &current_cache,
+                            );
+                            if let Some(vol) = mounted_vol {
+                                let _ = Command::new("hdiutil")
+                                    .args(["detach", vol.to_str().unwrap_or_default(), "-force", "-quiet"])
+                                    .output();
+                                let _ = fs::remove_dir_all(&vol);
+                            }
+                            if let Some(dir) = cleanup_dir {
+                                let _ = fs::remove_dir_all(&dir);
+                            }
+                            install_outcome
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match res {
+                        Ok(installed_files) => {
+                            install_progress.finish(est);
+                            if let Err(e) = mark_font_managed(
+                                &task.name,
+                                &task.remote_version,
+                                &task.remote_version,
+                                &task.download_url,
+                                Some(sha256_hash.clone()),
+                                installed_files,
+                            ) {
+                                transcript.println(format!(
+                                    "{}\x1b[33mwarning:\x1b[0m installed but failed to update cache: {}",
+                                    bar_indent, e
+                                ));
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            install_progress.clear();
+                            Err(e)
+                        }
+                    }
+                }
             };
 
             match install_res {
@@ -740,7 +842,8 @@ pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(),
             if other_installed {
                 let target_path = other.primary_install_path();
                 let target_disp = target_path.display().to_string();
-                let is_managed = cache::was_managed(&other.name);
+                let is_managed = cache::was_managed_by_type(&other.name, other.package_type);
+                let type_flag = if other.is_font() { " --font" } else { "" };
                 let uninstall_hint = if is_managed {
                     let alias = other
                         .aliases
@@ -748,8 +851,9 @@ pub fn check_conflicting_apps(recipe: &Recipe, recipes: &[Recipe]) -> Result<(),
                         .map(|s| s.as_str())
                         .unwrap_or(&other.name);
                     format!(
-                        "To resolve this, uninstall it first:\n  {} uninstall {}",
+                        "To resolve this, uninstall it first:\n  {} uninstall{} {}",
                         paths::runner_cmd(),
+                        type_flag,
                         alias
                     )
                 } else {
@@ -789,7 +893,13 @@ fn check_one_conflict(recipe: &Recipe, conflict: &str, recipes: &[Recipe]) -> Op
         if is_installed {
             let target_path = target_recipe.primary_install_path();
             let target_disp = target_path.display().to_string();
-            let is_managed = cache::was_managed(&target_recipe.name);
+            let is_managed =
+                cache::was_managed_by_type(&target_recipe.name, target_recipe.package_type);
+            let type_flag = if target_recipe.is_font() {
+                " --font"
+            } else {
+                ""
+            };
             let uninstall_hint = if is_managed {
                 let alias = target_recipe
                     .aliases
@@ -797,8 +907,9 @@ fn check_one_conflict(recipe: &Recipe, conflict: &str, recipes: &[Recipe]) -> Op
                     .map(|s| s.as_str())
                     .unwrap_or(&target_recipe.name);
                 format!(
-                    "To resolve this, uninstall it first:\n  {} uninstall {}",
+                    "To resolve this, uninstall it first:\n  {} uninstall{} {}",
                     paths::runner_cmd(),
+                    type_flag,
                     alias
                 )
             } else {
@@ -898,6 +1009,464 @@ pub fn install_app(name: &str, remote_version: &str, download_url: &str) -> Resu
     )?;
 
     println!("  \x1b[32m✓\x1b[0m {} installed successfully.", name);
+    Ok(())
+}
+
+pub const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc", "woff", "woff2", "dfont"];
+
+pub fn is_font_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') || trimmed.starts_with("._") {
+        return false;
+    }
+    Path::new(trimmed)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| {
+            FONT_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+        .unwrap_or(false)
+}
+
+fn is_safe_font_basename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\']) {
+        return false;
+    }
+    let mut comps = Path::new(trimmed).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+pub fn check_unmanaged_font_targets_in_dir(
+    pkg_name: &str,
+    install_hint: &str,
+    font_files: &[String],
+    fonts_dir: &Path,
+    cache: &UpdateCache,
+) -> Result<(), String> {
+    for raw in font_files {
+        let basename = raw.trim();
+        if !is_safe_font_basename(basename) {
+            return Err(format!(
+                "Invalid font filename '{}' in recipe '{}'",
+                raw, pkg_name
+            ));
+        }
+        let target = fonts_dir.join(basename);
+        if fs::symlink_metadata(&target).is_ok() {
+            if let Some(owner) = cache.font_file_owner(basename) {
+                if owner.name.eq_ignore_ascii_case(pkg_name) {
+                    continue;
+                }
+                return Err(format!(
+                    "Font file '{}' is already owned by rpm-managed font '{}'.",
+                    target.display(),
+                    owner.name
+                ));
+            }
+            return Err(format!(
+                "'{}' cannot be installed because '{}' already exists at {} and is not managed by rpm.\n\
+                 Remove or back up '{}' first (or run '{} migrate --fonts' if installed via Homebrew), then run:\n  \
+                 {} install --font {}",
+                pkg_name,
+                basename,
+                target.display(),
+                target.display(),
+                paths::runner_cmd(),
+                paths::runner_cmd(),
+                install_hint
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_unmanaged_font_targets(
+    pkg_name: &str,
+    install_hint: &str,
+    font_files: &[String],
+) -> Result<(), String> {
+    let cache = cache::load_cache_or_empty().unwrap_or_else(|_| UpdateCache::new(vec![]));
+    check_unmanaged_font_targets_in_dir(
+        pkg_name,
+        install_hint,
+        font_files,
+        &paths::fonts_dir(),
+        &cache,
+    )
+}
+
+fn collect_font_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') || fname == "__MACOSX" {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_font_files_recursive(&path, out);
+        } else if meta.is_file() && is_font_filename(&fname) {
+            out.push(path);
+        }
+    }
+}
+
+fn extract_font_sources(
+    archive_path: &Path,
+    sanitized_key: &str,
+    expected_font_files: &[String],
+) -> Result<(Vec<(String, PathBuf)>, Option<PathBuf>, Option<PathBuf>), String> {
+    let name_lower = archive_path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let (search_root, cleanup_dir, mounted_vol): (PathBuf, Option<PathBuf>, Option<PathBuf>) =
+        if is_font_filename(&name_lower) {
+            let basename = archive_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("font.ttf")
+                .to_string();
+            return Ok((vec![(basename, archive_path.to_path_buf())], None, None));
+        } else if name_lower.ends_with(".dmg") {
+            let mount = staging_path().join(format!("mnt-font-{}", sanitized_key));
+            let _ = fs::remove_dir_all(&mount);
+            fs::create_dir_all(&mount)
+                .map_err(|e| format!("Failed to create font mount point: {}", e))?;
+            let output = Command::new("hdiutil")
+                .args([
+                    "attach",
+                    "-nobrowse",
+                    "-readonly",
+                    "-noverify",
+                    "-noautoopen",
+                    "-mountpoint",
+                    mount.to_str().unwrap_or_default(),
+                    archive_path.to_str().unwrap_or_default(),
+                ])
+                .output()
+                .map_err(|e| format!("Failed to run hdiutil attach: {}", e))?;
+            if !output.status.success() {
+                let _ = fs::remove_dir_all(&mount);
+                return Err(format!(
+                    "hdiutil attach failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            (mount.clone(), None, Some(mount))
+        } else {
+            let extract_root = staging_path().join(format!("extract-font-{}", sanitized_key));
+            let _ = fs::remove_dir_all(&extract_root);
+            fs::create_dir_all(&extract_root)
+                .map_err(|e| format!("Failed to create font extract dir: {}", e))?;
+            let status = if name_lower.ends_with(".zip") {
+                Command::new("ditto")
+                    .args([
+                        "-x",
+                        "-k",
+                        archive_path.to_str().unwrap_or_default(),
+                        extract_root.to_str().unwrap_or_default(),
+                    ])
+                    .output()
+                    .map_err(|e| format!("Failed to run ditto: {}", e))?
+            } else {
+                let tar_flag = if name_lower.ends_with(".tar.xz") || name_lower.ends_with(".txz") {
+                    "-xJf"
+                } else if name_lower.ends_with(".tar.bz2") || name_lower.ends_with(".tbz2") {
+                    "-xjf"
+                } else if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
+                    "-xzf"
+                } else if name_lower.ends_with(".tar") {
+                    "-xf"
+                } else {
+                    let _ = fs::remove_dir_all(&extract_root);
+                    return Err(format!(
+                        "Unsupported font archive type '{}'. Expected font file, .zip, .tar.gz, .tar.xz, or .dmg",
+                        name_lower
+                    ));
+                };
+                Command::new("tar")
+                    .args([
+                        tar_flag,
+                        archive_path.to_str().unwrap_or_default(),
+                        "-C",
+                        extract_root.to_str().unwrap_or_default(),
+                    ])
+                    .output()
+                    .map_err(|e| format!("Failed to run tar: {}", e))?
+            };
+            if !status.status.success() {
+                let _ = fs::remove_dir_all(&extract_root);
+                return Err(format!(
+                    "Failed to extract font archive {}: {}",
+                    archive_path.display(),
+                    String::from_utf8_lossy(&status.stderr).trim()
+                ));
+            }
+            (extract_root.clone(), Some(extract_root), None)
+        };
+
+    let mut discovered = Vec::new();
+    collect_font_files_recursive(&search_root, &mut discovered);
+
+    let filter_set: Vec<String> = expected_font_files
+        .iter()
+        .map(|f| f.trim().to_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    let mut matched: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_lower: Vec<String> = Vec::new();
+    discovered.sort();
+    for path in discovered {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let lower = fname.to_lowercase();
+        if !filter_set.is_empty() && !filter_set.contains(&lower) {
+            continue;
+        }
+        if !seen_lower.contains(&lower) {
+            seen_lower.push(lower);
+            matched.push((fname, path));
+        }
+    }
+
+    if matched.is_empty() {
+        if let Some(ref vol) = mounted_vol {
+            let _ = Command::new("hdiutil")
+                .args(["detach", vol.to_str().unwrap_or_default(), "-force", "-quiet"])
+                .output();
+            let _ = fs::remove_dir_all(vol);
+        }
+        if let Some(ref dir) = cleanup_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(format!(
+            "No matching font files found inside archive {}",
+            archive_path.display()
+        ));
+    }
+
+    matched.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    Ok((matched, cleanup_dir, mounted_vol))
+}
+
+pub(crate) fn install_font_files_atomic(
+    sources: &[(String, PathBuf)],
+    pkg_name: &str,
+    prev_installed_files: &[String],
+    quarantine_strip: bool,
+    fonts_dir: &Path,
+    cache: &UpdateCache,
+) -> Result<Vec<String>, String> {
+    if sources.is_empty() {
+        return Err(format!("No font files provided to install for '{}'", pkg_name));
+    }
+
+    let names: Vec<String> = sources.iter().map(|(n, _)| n.trim().to_string()).collect();
+    check_unmanaged_font_targets_in_dir(pkg_name, pkg_name, &names, fonts_dir, cache)?;
+
+    fs::create_dir_all(fonts_dir).map_err(|e| {
+        format!(
+            "Failed to create fonts directory {}: {}",
+            fonts_dir.display(),
+            e
+        )
+    })?;
+
+    let pid = std::process::id();
+    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut installed_names: Vec<String> = Vec::with_capacity(sources.len());
+
+    let copy_res = (|| -> Result<(), String> {
+        for (idx, (basename, src)) in sources.iter().enumerate() {
+            let clean_name = basename.trim();
+            let dest = fonts_dir.join(clean_name);
+            let bak_opt = if fs::symlink_metadata(&dest).is_ok() {
+                let bak = fonts_dir.join(format!(".{}.rpm-bak-{}", clean_name, pid));
+                let _ = fs::remove_file(&bak);
+                fs::rename(&dest, &bak)
+                    .map_err(|e| format!("Failed backing up {}: {}", dest.display(), e))?;
+                Some(bak)
+            } else {
+                None
+            };
+            backups.push((dest.clone(), bak_opt));
+
+            let tmp_dest = fonts_dir.join(format!(".{}.rpm-tmp-{}-{}", clean_name, pid, idx));
+            let _ = fs::remove_file(&tmp_dest);
+            fs::copy(src, &tmp_dest).map_err(|e| {
+                let _ = fs::remove_file(&tmp_dest);
+                format!("Failed copying font {}: {}", clean_name, e)
+            })?;
+            if quarantine_strip {
+                let _ = local::remove_quarantine(&tmp_dest);
+            }
+            fs::rename(&tmp_dest, &dest).map_err(|e| {
+                let _ = fs::remove_file(&tmp_dest);
+                format!("Failed installing font {}: {}", dest.display(), e)
+            })?;
+            installed_names.push(clean_name.to_string());
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        for (dest, bak_opt) in backups.into_iter().rev() {
+            let _ = fs::remove_file(&dest);
+            if let Some(bak) = bak_opt {
+                let _ = fs::rename(bak, &dest);
+            }
+        }
+        return Err(err);
+    }
+
+    for (_, bak_opt) in backups {
+        if let Some(bak) = bak_opt {
+            let _ = fs::remove_file(bak);
+        }
+    }
+
+    for old_name in prev_installed_files {
+        let trimmed = old_name.trim();
+        if !is_safe_font_basename(trimmed) {
+            continue;
+        }
+        let still_present = installed_names
+            .iter()
+            .any(|cur| cur.eq_ignore_ascii_case(trimmed));
+        if !still_present {
+            let stale_path = fonts_dir.join(trimmed);
+            let _ = fs::remove_file(&stale_path);
+        }
+    }
+
+    Ok(installed_names)
+}
+
+fn mark_font_managed(
+    name: &str,
+    local_version: &str,
+    remote_version: &str,
+    download_url: &str,
+    sha256: Option<String>,
+    installed_files: Vec<String>,
+) -> Result<(), String> {
+    let mut cache = cache::load_cache_or_empty()?;
+    let previous = cache.find_by_type(name, PackageType::Font).cloned();
+    cache.upsert_by_type(CachedApp {
+        name: previous
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| name.to_string()),
+        package_type: PackageType::Font,
+        local_version: local_version.to_string(),
+        remote_version: remote_version.to_string(),
+        download_url: download_url.to_string(),
+        update_available: false,
+        managed: true,
+        sha256,
+        installed_files,
+        ..Default::default()
+    });
+    cache::save_cache(&cache)
+}
+
+pub(crate) fn uninstall_font_in_dirs(
+    name: &str,
+    fonts_dir: &Path,
+    recipes_dir: &Path,
+    cache: &mut UpdateCache,
+) -> Result<Vec<String>, String> {
+    let entry = cache
+        .find_by_type(name, PackageType::Font)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Font '{}' is not installed or managed by rpm.\nInstall it first with: {} install --font {}",
+                name,
+                paths::runner_cmd(),
+                name.to_lowercase()
+            )
+        })?;
+
+    if !entry.managed {
+        return Err(format!(
+            "Font '{}' is in cache but not marked as managed by rpm.",
+            name
+        ));
+    }
+
+    let mut removed = Vec::new();
+    for raw in &entry.installed_files {
+        let trimmed = raw.trim();
+        if !is_safe_font_basename(trimmed) {
+            continue;
+        }
+        let target = fonts_dir.join(trimmed);
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::remove_file(&target).map_err(|e| {
+                format!("Failed removing font file {}: {}", target.display(), e)
+            })?;
+            removed.push(trimmed.to_string());
+        }
+    }
+
+    let canonical = entry.name.clone();
+    if let Some(cached) = cache.find_by_type_mut(&canonical, PackageType::Font) {
+        cached.managed = false;
+        cached.local_version = "Not Installed".to_string();
+        cached.update_available = !cached.download_url.is_empty() && !cached.remote_version.is_empty();
+        cached.installed_files.clear();
+    }
+    cache.touch();
+
+    let recipes = recipe::load_recipes_from_dir(recipes_dir).unwrap_or_default();
+    if let Some(r) = recipe::find_recipe_by_type(&canonical, &recipes, PackageType::Font)
+        .or_else(|| recipe::find_recipe_by_type(name, &recipes, PackageType::Font))
+    {
+        if matches!(r.origin(), recipe::RecipeOrigin::Homebrew { .. }) {
+            for sub in ["font", "cask"] {
+                for cand in std::iter::once(&r.name).chain(r.aliases.iter()) {
+                    let p = recipes_dir
+                        .join("homebrew")
+                        .join(sub)
+                        .join(format!("{}.toml", cand.to_lowercase()));
+                    if p.exists() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
+/// Safely removes a managed font's files from `fonts_dir()`, updates cache, and removes generated recipe.
+pub fn uninstall_font(name: &str) -> Result<(), String> {
+    let mut cache = cache::load_cache_or_empty()?;
+    let removed = uninstall_font_in_dirs(name, &paths::fonts_dir(), &paths::recipes_dir(), &mut cache)?;
+    cache::save_cache(&cache)?;
+    println!(
+        "  \x1b[32m✓\x1b[0m Uninstalled font '{}' ({} file(s) removed).",
+        name,
+        removed.len()
+    );
     Ok(())
 }
 
@@ -3048,6 +3617,7 @@ mod tests {
             suite_dir: None,
             extra_bundles: Vec::new(),
             cli_binaries: Vec::new(),
+            font_files: Vec::new(),
             homepage: None,
             description: None,
             license: None,
@@ -3828,5 +4398,133 @@ mod tests {
         assert_eq!(ok_five.len(), 5);
         tr_five.println("  \x1b[38;2;90;90;90m│\x1b[0m");
         tr_five.println("\x1b[1;34m==>\x1b[0m \x1b[1mInstalling 5 packages...\x1b[0m\n");
+    }
+
+    #[test]
+    fn test_install_upgrade_rollback_and_uninstall_fonts_in_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fonts_dir = tmp.path().join("Fonts");
+        let recipes_dir = tmp.path().join("recipes");
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::create_dir_all(recipes_dir.join("homebrew/font")).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let reg_v1 = src_dir.join("Demo-Regular.ttf");
+        let bold_v1 = src_dir.join("Demo-Bold.ttf");
+        fs::write(&reg_v1, b"font-reg-v1").unwrap();
+        fs::write(&bold_v1, b"font-bold-v1").unwrap();
+
+        // 1. Refuse unmanaged existing font file
+        let unmanaged_target = fonts_dir.join("Demo-Regular.ttf");
+        fs::write(&unmanaged_target, b"unmanaged").unwrap();
+        let empty_cache = UpdateCache::new(vec![]);
+        let unmanaged_err = install_font_files_atomic(
+            &[("Demo-Regular.ttf".to_string(), reg_v1.clone())],
+            "font-demo",
+            &[],
+            false,
+            &fonts_dir,
+            &empty_cache,
+        )
+        .unwrap_err();
+        assert!(unmanaged_err.contains("not managed by rpm"));
+        assert_eq!(fs::read(&unmanaged_target).unwrap(), b"unmanaged");
+        fs::remove_file(&unmanaged_target).unwrap();
+
+        // 2. Fresh install of 2 font files
+        let installed = install_font_files_atomic(
+            &[
+                ("Demo-Regular.ttf".to_string(), reg_v1),
+                ("Demo-Bold.ttf".to_string(), bold_v1),
+            ],
+            "font-demo",
+            &[],
+            false,
+            &fonts_dir,
+            &empty_cache,
+        )
+        .unwrap();
+        assert_eq!(installed, vec!["Demo-Regular.ttf", "Demo-Bold.ttf"]);
+        assert_eq!(fs::read(fonts_dir.join("Demo-Regular.ttf")).unwrap(), b"font-reg-v1");
+        assert_eq!(fs::read(fonts_dir.join("Demo-Bold.ttf")).unwrap(), b"font-bold-v1");
+
+        let mut cache = UpdateCache::new(vec![CachedApp {
+            name: "font-demo".to_string(),
+            package_type: PackageType::Font,
+            local_version: "1.0.0".to_string(),
+            remote_version: "2.0.0".to_string(),
+            managed: true,
+            installed_files: installed.clone(),
+            ..Default::default()
+        }]);
+
+        // 3. Upgrade replacing Demo-Regular.ttf and pruning stale Demo-Bold.ttf
+        let reg_v2 = src_dir.join("Demo-Regular-v2.ttf");
+        fs::write(&reg_v2, b"font-reg-v2").unwrap();
+        let upgraded = install_font_files_atomic(
+            &[("Demo-Regular.ttf".to_string(), reg_v2)],
+            "font-demo",
+            &installed,
+            false,
+            &fonts_dir,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(upgraded, vec!["Demo-Regular.ttf"]);
+        assert_eq!(fs::read(fonts_dir.join("Demo-Regular.ttf")).unwrap(), b"font-reg-v2");
+        assert!(!fonts_dir.join("Demo-Bold.ttf").exists());
+
+        if let Some(entry) = cache.find_by_type_mut("font-demo", PackageType::Font) {
+            entry.local_version = "2.0.0".to_string();
+            entry.installed_files = upgraded.clone();
+        }
+
+        // 4. Rollback mid-batch preserves Demo-Regular.ttf v2 when second copy fails
+        let reg_v3 = src_dir.join("Demo-Regular-v3.ttf");
+        fs::write(&reg_v3, b"font-reg-v3").unwrap();
+        let missing_src = src_dir.join("DoesNotExist.ttf");
+        let rb_err = install_font_files_atomic(
+            &[
+                ("Demo-Regular.ttf".to_string(), reg_v3),
+                ("Demo-Italic.ttf".to_string(), missing_src),
+            ],
+            "font-demo",
+            &upgraded,
+            false,
+            &fonts_dir,
+            &cache,
+        )
+        .unwrap_err();
+        assert!(rb_err.contains("Failed copying font"));
+        assert_eq!(fs::read(fonts_dir.join("Demo-Regular.ttf")).unwrap(), b"font-reg-v2");
+        assert!(!fonts_dir.join("Demo-Italic.ttf").exists());
+
+        // 5. Uninstall removes font files, clears cache, and removes generated homebrew font recipe
+        let hb_recipe = recipes_dir.join("homebrew/font/font-demo.toml");
+        fs::write(
+            &hb_recipe,
+            r#"
+name = "font-demo"
+package_type = "font"
+font_files = ["Demo-Regular.ttf"]
+origin = "homebrew"
+track = "verified"
+[source]
+type = "homebrew_cask"
+cask = "font-demo"
+[livecheck]
+strategy = "homebrew_cask"
+cask = "font-demo"
+"#,
+        )
+        .unwrap();
+        let removed = uninstall_font_in_dirs("font-demo", &fonts_dir, &recipes_dir, &mut cache).unwrap();
+        assert_eq!(removed, vec!["Demo-Regular.ttf"]);
+        assert!(!fonts_dir.join("Demo-Regular.ttf").exists());
+        assert!(!hb_recipe.exists());
+        let entry = cache.find_by_type("font-demo", PackageType::Font).unwrap();
+        assert!(!entry.managed);
+        assert!(entry.installed_files.is_empty());
     }
 }

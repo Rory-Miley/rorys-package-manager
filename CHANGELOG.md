@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.9.0] - 2026-12-10
+
+### Added
+- **First-Class Font Management (`PackageType::Font`)**: Added a dedicated font package type across `recipes/rpm/font/` and `recipes/homebrew/font/` that installs font files atomically into `~/Library/Fonts` (`./local/fonts` in dev mode) with unmanaged-font protection, quarantine stripping, stale-file pruning on upgrade, and safe `rpm uninstall --font`.
+- **Zero-Copy Homebrew Font Migration (`rpm migrate --fonts`)**: Added `discover_homebrew_fonts`, `migrate_font_in_dirs`, `--fonts` / `--all` CLI flags, and `[3] Fonts` / `[4] All` options in the `rpm migrate` menu to adopt Homebrew font casks without modifying existing font files in `~/Library/Fonts`.
+- **`# Fonts` Section in `rpm list` & `--font` CLI Support**: Added `# Fonts` grouping alongside `# Apps`, `# Tools`, and `# Dependencies` in `rpm list` and `rpm list -v`, plus `--font` filtering in `rpm install` and `rpm uninstall` and comprehensive unit tests across `paths`, `recipe`, `cache`, `network`, `installer`, `migrate`, and `cli`.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

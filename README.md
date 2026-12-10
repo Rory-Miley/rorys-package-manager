@@ -82,14 +82,14 @@ cargo run -- <command>
 
 | Command | Description |
 |---|---|
-| `rpm install [--app \| --tool] [--no-quarantine] <pkg>...` | Install one or more GUI apps or CLI tools by name, alias, or Homebrew token (`-c` for clean download, `--verified` or `--upstream` for Homebrew cask track override, `--no-quarantine` to strip Apple quarantine on Homebrew packages) |
-| `rpm update [-v]` | Check installed apps and tools against upstream releases, refresh the update cache, and notify if a newer `rpm` release is available |
-| `rpm upgrade [-v] [-c] [--no-quarantine]` | Download (up to 3 concurrently), verify SHA-256, and install pending updates for managed apps and tools |
-| `rpm list [-v]` | List locally installed packages grouped under `# Apps`, `# Tools`, and `# Dependencies` (`-v` for target paths, dependency edges, descriptions, and recipe origins) |
-| `rpm uninstall [--app \| --tool] <pkg>` | Safely remove a managed app from `/Applications` or a CLI tool from `/opt/rpm/` (auto-removes orphaned dependencies) |
+| `rpm install [--app \| --tool \| --font] [--no-quarantine] <pkg>...` | Install one or more GUI apps, CLI tools, or fonts by name, alias, or Homebrew token (`-c` for clean download, `--verified` or `--upstream` for Homebrew cask track override, `--no-quarantine` to strip Apple quarantine on Homebrew packages) |
+| `rpm update [-v]` | Check installed apps, tools, and fonts against upstream releases, refresh the update cache, and notify if a newer `rpm` release is available |
+| `rpm upgrade [-v] [-c] [--no-quarantine]` | Download (up to 3 concurrently), verify SHA-256, and install pending updates for managed apps, tools, and fonts |
+| `rpm list [-v]` | List locally installed packages grouped under `# Apps`, `# Tools`, `# Fonts`, and `# Dependencies` (`-v` for target paths, dependency edges, descriptions, and recipe origins) |
+| `rpm uninstall [--app \| --tool \| --font] <pkg>` | Safely remove a managed app from `/Applications`, a CLI tool from `/opt/rpm/`, or a font from `~/Library/Fonts` (auto-removes orphaned dependencies) |
 | `rpm cleanup [pkg] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
 | `rpm homebrew [-default \| -upstream \| -request]` | View or set the default verification track for Homebrew casks |
-| `rpm migrate [homebrew] [--apps \| --tools] [--dry-run] [-v]` | Interactively adopt existing Homebrew GUI apps (including suites) and/or CLI tools into `rpm` |
+| `rpm migrate [homebrew] [--apps \| --tools \| --fonts \| --all] [--dry-run] [-v]` | Interactively adopt existing Homebrew GUI apps (including suites), CLI tools, and/or fonts into `rpm` |
 | `rpm self-update [-v]` | Download, verify SHA-256, and atomically update `rpm` from GitHub Releases (Apple Silicon) and sync native recipes |
 | `rpm -v` / `rpm --version` | Show the installed `rpm` version |
 | `rpm help` | Show CLI usage and available local recipes |
@@ -97,10 +97,11 @@ cargo run -- <command>
 ### Common Examples
 
 ```sh
-# Install GUI apps or CLI tools (single or batch)
+# Install GUI apps, CLI tools, or fonts (single or batch)
 rpm install qbt
 rpm install librewolf qbt vlc
 rpm install fastfetch jq
+rpm install font-0xproto-nerd-font
 
 # Disambiguate when a package exists as both a GUI app and a CLI tool
 rpm install --tool emacs
@@ -111,7 +112,7 @@ rpm install vlc --verified       # Homebrew-vetted URL & SHA-256
 rpm install vlc --upstream       # Direct developer release
 rpm install some-app --no-quarantine
 
-# Check for updates and upgrade managed apps & tools
+# Check for updates and upgrade managed packages
 rpm update
 rpm upgrade
 
@@ -119,12 +120,13 @@ rpm upgrade
 rpm list -v
 rpm migrate
 rpm migrate --tools --dry-run
+rpm migrate --fonts --dry-run
 rpm self-update
 rpm --version
 rpm cleanup
 ```
 
-> **Note on Existing Files & Apps:** If an app already exists in `/Applications` or a binary/file already exists in `/opt/rpm/{bin,sbin,share}` and was **not** installed by `rpm` (unmanaged), `rpm` will refuse to overwrite or auto-update it. Remove the existing file or bundle first if you want `rpm` to manage it.
+> **Note on Existing Files & Apps:** If an app already exists in `/Applications`, a binary/file already exists in `/opt/rpm/{bin,sbin,share}`, or a font file already exists in `~/Library/Fonts` and was **not** installed by `rpm` (unmanaged), `rpm` will refuse to overwrite or auto-update it. Remove the existing file or bundle first (or run `rpm migrate` for Homebrew-installed packages) if you want `rpm` to manage it.
 
 ---
 

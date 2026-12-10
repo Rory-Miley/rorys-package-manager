@@ -161,9 +161,23 @@ impl UpdateCache {
 
     /// Returns the managed package (tool or app) owning a relative path (e.g. `bin/jq`) under `tool_prefix`.
     pub fn file_owner(&self, rel_path: &str) -> Option<&CachedApp> {
-        self.apps
-            .iter()
-            .find(|app| app.managed && app.installed_files.iter().any(|f| f == rel_path))
+        self.apps.iter().find(|app| {
+            app.managed
+                && app.package_type != PackageType::Font
+                && app.installed_files.iter().any(|f| f == rel_path)
+        })
+    }
+
+    /// Returns the managed font owning `filename` under `fonts_dir()` (case-insensitive).
+    pub fn font_file_owner(&self, filename: &str) -> Option<&CachedApp> {
+        self.apps.iter().find(|app| {
+            app.managed
+                && app.package_type == PackageType::Font
+                && app
+                    .installed_files
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(filename))
+        })
     }
 
     /// Returns all managed tool dependencies that were not requested by the user and have no remaining dependents.
@@ -472,5 +486,34 @@ mod tests {
             Some("jq")
         );
         assert!(cache.file_owner("bin/ghost").is_none());
+    }
+
+    #[test]
+    fn test_font_file_owner_isolated_from_tool_file_owner() {
+        let cache = UpdateCache::new(vec![
+            CachedApp {
+                name: "font-0xproto-nerd-font".to_string(),
+                package_type: PackageType::Font,
+                managed: true,
+                installed_files: vec!["0xProtoNerdFont-Regular.ttf".to_string()],
+                ..Default::default()
+            },
+            CachedApp {
+                name: "some-tool".to_string(),
+                package_type: PackageType::Tool,
+                managed: true,
+                installed_files: vec!["bin/some-tool".to_string()],
+                ..Default::default()
+            },
+        ]);
+
+        assert!(cache.file_owner("0xProtoNerdFont-Regular.ttf").is_none());
+        assert_eq!(
+            cache
+                .font_file_owner("0xprotonerdfont-regular.ttf")
+                .map(|a| a.name.as_str()),
+            Some("font-0xproto-nerd-font")
+        );
+        assert!(cache.font_file_owner("bin/some-tool").is_none());
     }
 }

@@ -837,11 +837,19 @@ pub struct HomebrewCaskInfo {
     pub suite_dir: Option<String>,
     pub extra_bundles: Vec<String>,
     pub cli_binaries: Vec<CaskBinary>,
+    pub font_files: Vec<String>,
     pub download_url: String,
     pub sha256: Option<String>,
     pub conflicts: Vec<String>,
     pub disabled: bool,
     pub disable_reason: Option<String>,
+}
+
+impl HomebrewCaskInfo {
+    /// Returns true when this cask installs font artifacts directly without a GUI app bundle/suite.
+    pub fn is_font_cask(&self) -> bool {
+        !self.font_files.is_empty() && self.suite_dir.is_none() && self.bundle_name.is_empty()
+    }
 }
 
 fn is_safe_relative_subpath(rel: &str) -> bool {
@@ -948,10 +956,11 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    // Extract suite_dir, all app bundles, and cli_binaries from artifacts
+    // Extract suite_dir, all app bundles, cli_binaries, and font_files from artifacts
     let mut suite_dir: Option<String> = None;
     let mut app_bundles: Vec<String> = Vec::new();
     let mut cli_binaries: Vec<CaskBinary> = Vec::new();
+    let mut font_files: Vec<String> = Vec::new();
     let mut push_unique_app = |raw: &str| {
         let cleaned = clean_artifact_name(raw);
         if cleaned.is_empty() {
@@ -970,6 +979,18 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
             .any(|existing| existing.target.eq_ignore_ascii_case(&bin.target))
         {
             cli_binaries.push(bin);
+        }
+    };
+    let mut push_unique_font = |raw: &str| {
+        let cleaned = clean_artifact_name(raw);
+        if cleaned.is_empty() {
+            return;
+        }
+        if !font_files
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
+        {
+            font_files.push(cleaned);
         }
     };
 
@@ -1029,13 +1050,29 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
                     }
                 }
             }
+
+            if let Some(font_val) = art.get("font").and_then(|v| v.as_array()) {
+                if let Some(target) = font_val
+                    .get(1)
+                    .and_then(|v| v.get("target"))
+                    .and_then(|v| v.as_str())
+                {
+                    push_unique_font(target);
+                } else {
+                    for item in font_val {
+                        if let Some(s) = item.as_str() {
+                            push_unique_font(s);
+                        }
+                    }
+                }
+            }
         }
     }
 
     let (bundle_name, extra_bundles) = if !app_bundles.is_empty() {
         let primary = app_bundles.remove(0);
         (primary, app_bundles)
-    } else if suite_dir.is_some() {
+    } else if suite_dir.is_some() || !font_files.is_empty() {
         (String::new(), Vec::new())
     } else {
         let fallback = if name.ends_with(".app") {
@@ -1103,6 +1140,7 @@ pub fn parse_cask_json_value(val: &serde_json::Value) -> Result<HomebrewCaskInfo
         suite_dir,
         extra_bundles,
         cli_binaries,
+        font_files,
         download_url,
         sha256,
         conflicts,
@@ -1233,6 +1271,13 @@ pub fn fetch_raw_github_recipes(
         let tool_url = format!("{}/tool/{}.toml", base, clean);
         if let Some(body) = fetch_raw_github_url(&client, &tool_url)? {
             results.push((PackageType::Tool, body));
+        }
+    }
+
+    if filter.map_or(true, |t| t == PackageType::Font) {
+        let font_url = format!("{}/font/{}.toml", base, clean);
+        if let Some(body) = fetch_raw_github_url(&client, &font_url)? {
+            results.push((PackageType::Font, body));
         }
     }
 
@@ -1484,6 +1529,46 @@ mod tests {
         assert!(err.contains("SHA-256 integrity check failed"));
         assert!(!bad_dest.exists());
         assert!(!bad_part.exists());
+    }
+
+    #[test]
+    fn test_parse_cask_json_font() {
+        let val = serde_json::json!({
+            "token": "font-0xproto-nerd-font",
+            "name": ["0xProto Nerd Font"],
+            "desc": "Developer targeted font",
+            "homepage": "https://github.com/ryanoasis/nerd-fonts",
+            "version": "3.5.1",
+            "url": "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/0xProto.tar.xz",
+            "sha256": "deadbeef",
+            "artifacts": [
+                {
+                    "font": [
+                        "0xProtoNerdFont-Regular.ttf",
+                        "0xProtoNerdFont-Bold.ttf"
+                    ]
+                },
+                {
+                    "font": [
+                        "nested/0xProtoNerdFont-Italic.ttf",
+                        { "target": "0xProtoNerdFont-Italic.ttf" }
+                    ]
+                }
+            ]
+        });
+
+        let info = parse_cask_json_value(&val).unwrap();
+        assert!(info.is_font_cask());
+        assert!(info.bundle_name.is_empty());
+        assert!(info.suite_dir.is_none());
+        assert_eq!(
+            info.font_files,
+            vec![
+                "0xProtoNerdFont-Regular.ttf",
+                "0xProtoNerdFont-Bold.ttf",
+                "0xProtoNerdFont-Italic.ttf"
+            ]
+        );
     }
 }
 
