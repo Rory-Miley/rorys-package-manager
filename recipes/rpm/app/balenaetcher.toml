@@ -1,6 +1,6 @@
-name = "balenaEtcher"
-aliases = ["balenaetcher", "etcher", "balena-etcher"]
-bundle_name = "balenaEtcher.app"
+name = "Etcher"
+aliases = ["etcher", "balenaetcher", "balena-etcher"]
+bundle_name = "Etcher.app"
 homepage = "https://etcher.balena.io"
 description = "Flash OS images to SD cards and USB drives, safely and easily"
 quarantine_strip = true

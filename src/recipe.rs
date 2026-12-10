@@ -939,8 +939,8 @@ mod tests {
     fn test_parse_balenaetcher_recipe() {
         let content = fs::read_to_string("recipes/rpm/app/balenaetcher.toml").unwrap();
         let recipe: Recipe = toml::from_str(&content).unwrap();
-        assert_eq!(recipe.name, "balenaEtcher");
-        assert_eq!(recipe.bundle_name, "balenaEtcher.app");
+        assert_eq!(recipe.name, "Etcher");
+        assert_eq!(recipe.bundle_name, "Etcher.app");
         assert!(recipe.quarantine_strip);
         assert!(recipe.matches("etcher"));
         assert!(recipe.matches("balenaetcher"));
