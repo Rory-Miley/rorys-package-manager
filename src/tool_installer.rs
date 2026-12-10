@@ -1242,6 +1242,25 @@ fn copy_exposed_entry_with_symlink_rewrite(
     }
 }
 
+fn copy_dir_recursive_preserving_symlinks(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Failed creating dir {}: {}", dst_dir.display(), e))?;
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| format!("Failed reading dir {}: {}", src_dir.display(), e))?;
+    for entry in entries.flatten() {
+        let sp = entry.path();
+        let dp = dst_dir.join(entry.file_name());
+        let meta = fs::symlink_metadata(&sp)
+            .map_err(|e| format!("Failed reading {}: {}", sp.display(), e))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            copy_dir_recursive_preserving_symlinks(&sp, &dp)?;
+        } else {
+            copy_entry_preserving_symlinks(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_entry_preserving_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
@@ -1424,10 +1443,21 @@ fn ensure_within_prefix(path: &Path, prefix: &Path) -> Result<PathBuf, String> {
 
 fn expand_post_install_template(
     tmpl: &str,
+    meta: &HomebrewFormulaMetadata,
     prefix: &Path,
     pkg_name: &str,
     install_root_abs: &Path,
 ) -> PathBuf {
+    let stable_ver = meta.versions.stable.trim();
+    let major_ver = stable_ver.split('.').next().unwrap_or("");
+    let major_minor_ver = {
+        let mut parts = stable_ver.split('.');
+        match (parts.next(), parts.next()) {
+            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => format!("{}.{}", a, b),
+            _ => stable_ver.to_string(),
+        }
+    };
+
     let etc_dir = prefix.join("etc");
     let pkgetc_dir = etc_dir.join(pkg_name);
     let var_dir = prefix.join("var");
@@ -1438,13 +1468,25 @@ fn expand_post_install_template(
         prefix.join("share").join(pkg_name)
     };
     let libexec_dir = install_root_abs.join("libexec");
-    let bin_dir = if install_root_abs.join("bin").exists() {
+    let frameworks_dir = install_root_abs.join("Frameworks");
+    let lib_dir = install_root_abs.join("lib");
+    let share_dir = install_root_abs.join("share");
+    let include_dir = install_root_abs.join("include");
+    let bin_dir = if meta.keg_only && install_root_abs.join("bin").exists() {
         install_root_abs.join("bin")
     } else {
         prefix.join("bin")
     };
+    let sbin_dir = if meta.keg_only && install_root_abs.join("sbin").exists() {
+        install_root_abs.join("sbin")
+    } else {
+        prefix.join("sbin")
+    };
 
     let s = tmpl
+        .replace("{{version.major_minor}}", &major_minor_ver)
+        .replace("{{version.major}}", major_ver)
+        .replace("{{version}}", stable_ver)
         .replace("{{HOMEBREW_PREFIX}}", &prefix.to_string_lossy())
         .replace("{{pkgetc}}", &pkgetc_dir.to_string_lossy())
         .replace("{{etc}}", &etc_dir.to_string_lossy())
@@ -1453,6 +1495,11 @@ fn expand_post_install_template(
         .replace("{{opt_prefix}}", &opt_dir.to_string_lossy())
         .replace("{{pkgshare}}", &pkgshare_dir.to_string_lossy())
         .replace("{{libexec}}", &libexec_dir.to_string_lossy())
+        .replace("{{frameworks}}", &frameworks_dir.to_string_lossy())
+        .replace("{{lib}}", &lib_dir.to_string_lossy())
+        .replace("{{share}}", &share_dir.to_string_lossy())
+        .replace("{{include}}", &include_dir.to_string_lossy())
+        .replace("{{sbin}}", &sbin_dir.to_string_lossy())
         .replace("{{bin}}", &bin_dir.to_string_lossy());
 
     let p = PathBuf::from(&s);
@@ -1465,6 +1512,7 @@ fn expand_post_install_template(
 
 fn resolve_step_path_obj(
     val: Option<&toml::Value>,
+    meta: &HomebrewFormulaMetadata,
     prefix: &Path,
     pkg_name: &str,
     install_root_abs: &Path,
@@ -1474,29 +1522,342 @@ fn resolve_step_path_obj(
         Some(toml::Value::Table(tbl)) => {
             let base = tbl.get("base").and_then(|v| v.as_str());
             let sub = tbl.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let join_sub = |root: PathBuf| -> String {
+                if sub.is_empty() {
+                    root.to_string_lossy().to_string()
+                } else {
+                    root.join(sub).to_string_lossy().to_string()
+                }
+            };
             match base {
-                Some("libexec") => install_root_abs
-                    .join("libexec")
-                    .join(sub)
-                    .to_string_lossy()
-                    .to_string(),
-                Some("bin") => prefix.join("bin").join(sub).to_string_lossy().to_string(),
-                Some("etc") => prefix.join("etc").join(sub).to_string_lossy().to_string(),
-                Some("pkgetc") => prefix
-                    .join("etc")
-                    .join(pkg_name)
-                    .join(sub)
-                    .to_string_lossy()
-                    .to_string(),
-                Some("var") => prefix.join("var").join(sub).to_string_lossy().to_string(),
-                Some("prefix") => install_root_abs.join(sub).to_string_lossy().to_string(),
+                Some("libexec") => join_sub(install_root_abs.join("libexec")),
+                Some("frameworks") => join_sub(install_root_abs.join("Frameworks")),
+                Some("lib") => join_sub(install_root_abs.join("lib")),
+                Some("share") => join_sub(install_root_abs.join("share")),
+                Some("pkgshare") => join_sub(install_root_abs.join("share").join(pkg_name)),
+                Some("include") => join_sub(install_root_abs.join("include")),
+                Some("bin") => {
+                    let b = if meta.keg_only && install_root_abs.join("bin").exists() {
+                        install_root_abs.join("bin")
+                    } else {
+                        prefix.join("bin")
+                    };
+                    join_sub(b)
+                }
+                Some("sbin") => {
+                    let s = if meta.keg_only && install_root_abs.join("sbin").exists() {
+                        install_root_abs.join("sbin")
+                    } else {
+                        prefix.join("sbin")
+                    };
+                    join_sub(s)
+                }
+                Some("etc") => join_sub(prefix.join("etc")),
+                Some("pkgetc") => join_sub(prefix.join("etc").join(pkg_name)),
+                Some("var") => join_sub(prefix.join("var")),
+                Some("prefix") => join_sub(install_root_abs.to_path_buf()),
+                Some("opt_prefix") => join_sub(prefix.join("opt").join(pkg_name)),
                 _ => sub.to_string(),
             }
         }
         _ => return Err("Missing path in post_install_step".to_string()),
     };
-    let expanded = expand_post_install_template(&raw, prefix, pkg_name, install_root_abs);
+    let expanded = expand_post_install_template(&raw, meta, prefix, pkg_name, install_root_abs);
     ensure_within_prefix(&expanded, prefix)
+}
+
+fn resolve_step_paths(
+    step: &BTreeMap<String, toml::Value>,
+    meta: &HomebrewFormulaMetadata,
+    prefix: &Path,
+    pkg_name: &str,
+    install_root_abs: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    if let Some(toml::Value::Array(arr)) = step.get("paths") {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(resolve_step_path_obj(
+                Some(item),
+                meta,
+                prefix,
+                pkg_name,
+                install_root_abs,
+            )?);
+        }
+        if out.is_empty() {
+            return Err("Missing path in post_install_step".to_string());
+        }
+        Ok(out)
+    } else {
+        Ok(vec![resolve_step_path_obj(
+            step.get("path").or_else(|| step.get("target")),
+            meta,
+            prefix,
+            pkg_name,
+            install_root_abs,
+        )?])
+    }
+}
+
+fn eval_step_guards(
+    step: &BTreeMap<String, toml::Value>,
+    meta: &HomebrewFormulaMetadata,
+    prefix: &Path,
+    pkg_name: &str,
+    install_root_abs: &Path,
+) -> bool {
+    let Some(toml::Value::Array(guards)) = step.get("guards") else {
+        return true;
+    };
+    for g in guards {
+        let Some(tbl) = g.as_table() else {
+            continue;
+        };
+        let cond = tbl.get("condition").and_then(|v| v.as_str()).unwrap_or("");
+        match cond {
+            "on" => {
+                let val = tbl.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                let matched = match val {
+                    "macos" => cfg!(target_os = "macos"),
+                    "linux" => cfg!(target_os = "linux"),
+                    "arm" | "arm64" => cfg!(target_arch = "aarch64"),
+                    "intel" | "x86_64" => cfg!(target_arch = "x86_64"),
+                    _ => false,
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            "if_exists" => {
+                let Ok(p) = resolve_step_path_obj(
+                    tbl.get("path").or_else(|| tbl.get("target")),
+                    meta,
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                ) else {
+                    return false;
+                };
+                if fs::symlink_metadata(&p).is_err() {
+                    return false;
+                }
+            }
+            "if_not_exists" | "unless_exists" => {
+                let Ok(p) = resolve_step_path_obj(
+                    tbl.get("path").or_else(|| tbl.get("target")),
+                    meta,
+                    prefix,
+                    pkg_name,
+                    install_root_abs,
+                ) else {
+                    return false;
+                };
+                if fs::symlink_metadata(&p).is_ok() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    if let Some(open) = pattern.find('{') {
+        if let Some(rel_close) = pattern[open + 1..].find('}') {
+            let close = open + 1 + rel_close;
+            let pre = &pattern[..open];
+            let inner = &pattern[open + 1..close];
+            let post = &pattern[close + 1..];
+            let mut results = Vec::new();
+            for alt in inner.split(',') {
+                let combined = format!("{}{}{}", pre, alt, post);
+                results.extend(expand_braces(&combined));
+            }
+            return results;
+        }
+    }
+    vec![pattern.to_string()]
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn walk_glob_recursive(dir: &Path, file_pat: &str, prefix: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut sorted: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    sorted.sort();
+    for path in sorted {
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if wildcard_match(file_pat, fname) {
+            if let Ok(safe) = ensure_within_prefix(&path, prefix) {
+                out.push(safe);
+            }
+        }
+        if let Ok(m) = fs::symlink_metadata(&path) {
+            if m.is_dir() && !m.file_type().is_symlink() {
+                walk_glob_recursive(&path, file_pat, prefix, out);
+            }
+        }
+    }
+}
+
+fn expand_glob_within_prefix(path: &Path, prefix: &Path) -> Result<Vec<PathBuf>, String> {
+    let raw = path.to_string_lossy();
+    let brace_expanded = expand_braces(&raw);
+    let mut results = Vec::new();
+
+    for pat in brace_expanded {
+        if !pat.contains('*') && !pat.contains('?') {
+            results.push(ensure_within_prefix(Path::new(&pat), prefix)?);
+            continue;
+        }
+
+        if let Some(idx) = pat.find("/**/") {
+            let base_str = &pat[..idx];
+            let suffix_pat = &pat[idx + 4..];
+            let file_pat = suffix_pat.rsplit('/').next().unwrap_or("*");
+            let base_dir = ensure_within_prefix(Path::new(base_str), prefix)?;
+            if base_dir.is_dir() {
+                walk_glob_recursive(&base_dir, file_pat, prefix, &mut results);
+            }
+        } else if let Some(base_str) = pat.strip_suffix("/**") {
+            let base_dir = ensure_within_prefix(Path::new(base_str), prefix)?;
+            if base_dir.is_dir() {
+                walk_glob_recursive(&base_dir, "*", prefix, &mut results);
+            }
+        } else {
+            let pat_path = Path::new(&pat);
+            let Some(parent) = pat_path.parent() else {
+                continue;
+            };
+            let Some(file_pat) = pat_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let safe_parent = ensure_within_prefix(parent, prefix)?;
+            if let Ok(entries) = fs::read_dir(&safe_parent) {
+                let mut matched: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|n| wildcard_match(file_pat, n))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                matched.sort();
+                for m in matched {
+                    results.push(ensure_within_prefix(&m, prefix)?);
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn compute_new_mode(current_mode: u32, mode_val: &toml::Value) -> Option<u32> {
+    match mode_val {
+        toml::Value::Integer(i) => Some(*i as u32),
+        toml::Value::String(s) => {
+            let trimmed = s.trim();
+            if let Ok(oct) = u32::from_str_radix(trimmed.trim_start_matches("0o"), 8) {
+                if !trimmed.contains(['+', '-', '=', 'u', 'g', 'o', 'a', 'r', 'w', 'x']) {
+                    return Some(oct);
+                }
+            }
+            let mut mode = current_mode & 0o7777;
+            for clause in trimmed.split(',') {
+                let clause = clause.trim();
+                let Some(op_idx) = clause.find(['+', '-', '=']) else {
+                    return None;
+                };
+                let who = &clause[..op_idx];
+                let op = clause.as_bytes()[op_idx] as char;
+                let perms_str = &clause[op_idx + 1..];
+
+                let mut who_mask = 0u32;
+                if who.is_empty() || who.contains('a') {
+                    who_mask = 0o777;
+                } else {
+                    if who.contains('u') {
+                        who_mask |= 0o700;
+                    }
+                    if who.contains('g') {
+                        who_mask |= 0o070;
+                    }
+                    if who.contains('o') {
+                        who_mask |= 0o007;
+                    }
+                }
+                if who_mask == 0 {
+                    return None;
+                }
+
+                let mut rwx_bits = 0u32;
+                for ch in perms_str.chars() {
+                    match ch {
+                        'r' => rwx_bits |= 0o444,
+                        'w' => rwx_bits |= 0o222,
+                        'x' => rwx_bits |= 0o111,
+                        _ => return None,
+                    }
+                }
+                let masked = rwx_bits & who_mask;
+                match op {
+                    '+' => mode |= masked,
+                    '-' => mode &= !masked,
+                    '=' => mode = (mode & !who_mask) | masked,
+                    _ => return None,
+                }
+            }
+            Some(mode)
+        }
+        _ => None,
+    }
+}
+
+fn record_if_exposed(path: &Path, prefix: &Path, created_exposed: &mut Vec<String>) {
+    if let Ok(rel) = path.strip_prefix(prefix) {
+        let rel_str = rel.to_string_lossy().to_string();
+        if rel_str.starts_with("bin/")
+            || rel_str.starts_with("sbin/")
+            || rel_str.starts_with("share/")
+        {
+            if !created_exposed.iter().any(|existing| existing == &rel_str) {
+                created_exposed.push(rel_str);
+            }
+        }
+    }
 }
 
 /// Executes declarative Homebrew `post_install_steps` inside `prefix`, enforcing path containment.
@@ -1506,137 +1867,216 @@ pub fn run_post_install_steps(
     prefix: &Path,
     install_root_abs: &Path,
 ) -> Result<(), String> {
+    run_post_install_steps_tracking(meta, pkg_name, prefix, install_root_abs).map(|_| ())
+}
+
+/// Executes declarative Homebrew `post_install_steps` inside `prefix` and returns any exposed
+/// `bin/` / `sbin/` / `share/` relative paths created by symlink steps.
+pub fn run_post_install_steps_tracking(
+    meta: &HomebrewFormulaMetadata,
+    pkg_name: &str,
+    prefix: &Path,
+    install_root_abs: &Path,
+) -> Result<Vec<String>, String> {
+    let mut created_exposed: Vec<String> = Vec::new();
+
     for step in &meta.post_install_steps {
+        if !eval_step_guards(step, meta, prefix, pkg_name, install_root_abs) {
+            continue;
+        }
         let step_type = step
             .get("type")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         match step_type {
             "mkdir_p" | "mkpath" => {
-                let target = resolve_step_path_obj(
-                    step.get("path").or_else(|| step.get("target")),
-                    prefix,
-                    pkg_name,
-                    install_root_abs,
-                )?;
-                fs::create_dir_all(&target).map_err(|e| {
-                    format!("post_install mkdir_p failed for {}: {}", target.display(), e)
-                })?;
+                for target in resolve_step_paths(step, meta, prefix, pkg_name, install_root_abs)? {
+                    fs::create_dir_all(&target).map_err(|e| {
+                        format!("post_install mkdir_p failed for {}: {}", target.display(), e)
+                    })?;
+                }
             }
             "symlink" => {
                 let source = resolve_step_path_obj(
                     step.get("source"),
+                    meta,
                     prefix,
                     pkg_name,
                     install_root_abs,
                 )?;
                 let target = resolve_step_path_obj(
                     step.get("target"),
+                    meta,
                     prefix,
                     pkg_name,
                     install_root_abs,
                 )?;
                 let force = step.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("post_install symlink mkdir failed: {}", e)
-                    })?;
-                }
-                if fs::symlink_metadata(&target).is_ok() {
-                    if force {
-                        let _ = fs::remove_file(&target);
-                    } else {
-                        continue;
+                let src_lossy = source.to_string_lossy();
+                let is_glob = step
+                    .get("source_glob")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || src_lossy.contains('*')
+                    || src_lossy.contains('{');
+
+                if is_glob {
+                    let sources = expand_glob_within_prefix(&source, prefix)?;
+                    if !sources.is_empty() {
+                        fs::create_dir_all(&target).map_err(|e| {
+                            format!("post_install symlink mkdir failed: {}", e)
+                        })?;
                     }
+                    for src_item in sources {
+                        let Some(fname) = src_item.file_name() else {
+                            continue;
+                        };
+                        let dst_link = ensure_within_prefix(&target.join(fname), prefix)?;
+                        if fs::symlink_metadata(&dst_link).is_ok() {
+                            if force {
+                                let _ = fs::remove_file(&dst_link);
+                            } else {
+                                continue;
+                            }
+                        }
+                        symlink(&src_item, &dst_link).map_err(|e| {
+                            format!(
+                                "post_install symlink {} -> {} failed: {}",
+                                dst_link.display(),
+                                src_item.display(),
+                                e
+                            )
+                        })?;
+                        record_if_exposed(&dst_link, prefix, &mut created_exposed);
+                    }
+                } else {
+                    let target_is_real_dir = fs::symlink_metadata(&target)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    let dst_link = if target_is_real_dir {
+                        if let Some(fname) = source.file_name() {
+                            ensure_within_prefix(&target.join(fname), prefix)?
+                        } else {
+                            target
+                        }
+                    } else {
+                        target
+                    };
+                    if let Some(parent) = dst_link.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("post_install symlink mkdir failed: {}", e)
+                        })?;
+                    }
+                    if fs::symlink_metadata(&dst_link).is_ok() {
+                        if force {
+                            let _ = fs::remove_file(&dst_link);
+                        } else {
+                            continue;
+                        }
+                    }
+                    symlink(&source, &dst_link).map_err(|e| {
+                        format!(
+                            "post_install symlink {} -> {} failed: {}",
+                            dst_link.display(),
+                            source.display(),
+                            e
+                        )
+                    })?;
+                    record_if_exposed(&dst_link, prefix, &mut created_exposed);
                 }
-                symlink(&source, &target).map_err(|e| {
-                    format!(
-                        "post_install symlink {} -> {} failed: {}",
-                        target.display(),
-                        source.display(),
-                        e
-                    )
-                })?;
             }
             "copy" => {
                 let source = resolve_step_path_obj(
                     step.get("source"),
+                    meta,
                     prefix,
                     pkg_name,
                     install_root_abs,
                 )?;
                 let target = resolve_step_path_obj(
                     step.get("target"),
+                    meta,
                     prefix,
                     pkg_name,
                     install_root_abs,
                 )?;
-                if source.exists() {
-                    copy_entry_preserving_symlinks(&source, &target)?;
+                if let Ok(src_meta) = fs::symlink_metadata(&source) {
+                    let target_is_real_dir = fs::symlink_metadata(&target)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    let dest = if target_is_real_dir {
+                        if let Some(fname) = source.file_name() {
+                            ensure_within_prefix(&target.join(fname), prefix)?
+                        } else {
+                            target
+                        }
+                    } else {
+                        target
+                    };
+                    if src_meta.is_dir() && !src_meta.file_type().is_symlink() {
+                        copy_dir_recursive_preserving_symlinks(&source, &dest)?;
+                    } else {
+                        copy_entry_preserving_symlinks(&source, &dest)?;
+                    }
                 }
             }
             "touch" => {
-                let target = resolve_step_path_obj(
-                    step.get("path").or_else(|| step.get("target")),
-                    prefix,
-                    pkg_name,
-                    install_root_abs,
-                )?;
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("post_install touch mkdir failed: {}", e))?;
-                }
-                if !target.exists() {
-                    fs::File::create(&target)
-                        .map_err(|e| format!("post_install touch failed: {}", e))?;
+                for target in resolve_step_paths(step, meta, prefix, pkg_name, install_root_abs)? {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("post_install touch mkdir failed: {}", e))?;
+                    }
+                    if !target.exists() {
+                        fs::File::create(&target)
+                            .map_err(|e| format!("post_install touch failed: {}", e))?;
+                    }
                 }
             }
             "set_permissions" => {
-                let target = resolve_step_path_obj(
-                    step.get("path").or_else(|| step.get("target")),
-                    prefix,
-                    pkg_name,
-                    install_root_abs,
-                )?;
+                let raw_targets =
+                    resolve_step_paths(step, meta, prefix, pkg_name, install_root_abs)?;
                 if let Some(mode_val) = step.get("mode").or_else(|| step.get("permissions")) {
-                    let mode_u32 = match mode_val {
-                        toml::Value::Integer(i) => Some(*i as u32),
-                        toml::Value::String(s) => {
-                            u32::from_str_radix(s.trim_start_matches("0o"), 8).ok()
+                    for raw_target in raw_targets {
+                        for target in expand_glob_within_prefix(&raw_target, prefix)? {
+                            let Ok(meta_fs) = fs::symlink_metadata(&target) else {
+                                continue;
+                            };
+                            if meta_fs.file_type().is_symlink() {
+                                continue;
+                            }
+                            if let Some(new_mode) =
+                                compute_new_mode(meta_fs.permissions().mode(), mode_val)
+                            {
+                                let mut perms = meta_fs.permissions();
+                                perms.set_mode(new_mode);
+                                let _ = fs::set_permissions(&target, perms);
+                            }
                         }
-                        _ => None,
-                    };
-                    if let (Some(m), Ok(meta_fs)) = (mode_u32, fs::metadata(&target)) {
-                        let mut perms = meta_fs.permissions();
-                        perms.set_mode(m);
-                        let _ = fs::set_permissions(&target, perms);
                     }
                 }
             }
             "remove" => {
-                let target = resolve_step_path_obj(
-                    step.get("path").or_else(|| step.get("target")),
-                    prefix,
-                    pkg_name,
-                    install_root_abs,
-                )?;
-                if let Ok(m) = fs::symlink_metadata(&target) {
-                    if m.is_dir() && !m.file_type().is_symlink() {
-                        let _ = fs::remove_dir_all(&target);
-                    } else {
-                        let _ = fs::remove_file(&target);
+                for target in resolve_step_paths(step, meta, prefix, pkg_name, install_root_abs)? {
+                    if let Ok(m) = fs::symlink_metadata(&target) {
+                        if m.is_dir() && !m.file_type().is_symlink() {
+                            let _ = fs::remove_dir_all(&target);
+                        } else {
+                            let _ = fs::remove_file(&target);
+                        }
                     }
                 }
             }
             "link_children" => {
                 let source = resolve_step_path_obj(
                     step.get("source"),
+                    meta,
                     prefix,
                     pkg_name,
                     install_root_abs,
                 )?;
                 let target = resolve_step_path_obj(
                     step.get("target"),
+                    meta,
                     prefix,
                     pkg_name,
                     install_root_abs,
@@ -1652,6 +2092,7 @@ pub fn run_post_install_steps(
                             symlink(&sp, &dp).map_err(|e| {
                                 format!("post_install link_children symlink failed: {}", e)
                             })?;
+                            record_if_exposed(&dp, prefix, &mut created_exposed);
                         }
                     }
                 }
@@ -1659,6 +2100,7 @@ pub fn run_post_install_steps(
             "run" => {
                 let cmd_path = resolve_step_path_obj(
                     step.get("command"),
+                    meta,
                     prefix,
                     pkg_name,
                     install_root_abs,
@@ -1679,6 +2121,7 @@ pub fn run_post_install_steps(
                             if let Some(s) = a.as_str() {
                                 let expanded = expand_post_install_template(
                                     s,
+                                    meta,
                                     prefix,
                                     pkg_name,
                                     install_root_abs,
@@ -1705,7 +2148,7 @@ pub fn run_post_install_steps(
             _ => {}
         }
     }
-    Ok(())
+    Ok(created_exposed)
 }
 
 /// Builds a `RelocationContext` using currently cached dependency roots plus any pending nodes.
@@ -1790,7 +2233,7 @@ pub fn install_extracted_bottle_to_prefix_with_opts(
     };
     let install_root_abs = prefix.join(&install_root_rel);
 
-    let exposed_rel_paths = collect_exposed_rel_paths(bottle_root, kind);
+    let mut exposed_rel_paths = collect_exposed_rel_paths(bottle_root, kind);
     check_preflight_file_collisions(
         &exposed_rel_paths,
         &recipe.name,
@@ -1954,7 +2397,13 @@ pub fn install_extracted_bottle_to_prefix_with_opts(
     // Execute declarative post_install_steps
     if let Some(ref meta) = recipe.homebrew_formula {
         if !meta.post_install_steps.is_empty() {
-            run_post_install_steps(meta, &recipe.name, prefix, &install_root_abs)?;
+            let extra_exposed =
+                run_post_install_steps_tracking(meta, &recipe.name, prefix, &install_root_abs)?;
+            for rel in extra_exposed {
+                if !exposed_rel_paths.iter().any(|existing| existing == &rel) {
+                    exposed_rel_paths.push(rel);
+                }
+            }
         }
     }
 
@@ -3223,5 +3672,144 @@ int main(void) {
                 sec
             );
         }
+    }
+
+    #[test]
+    fn test_post_install_steps_python315_paths_guards_globs_and_symbolic_chmod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let root_abs = prefix.join("pkg/python@3.15/3.15.3");
+        let scripts_dir = root_abs.join("Frameworks/Python.framework/Versions/3.15/lib/python3.15/venv/scripts");
+        let sub_dir = scripts_dir.join("common");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let f1 = scripts_dir.join("activate");
+        let f2 = sub_dir.join("Activate.ps1");
+        fs::write(&f1, b"activate").unwrap();
+        fs::write(&f2, b"ps1").unwrap();
+        fs::set_permissions(&f1, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&f2, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let val = serde_json::json!({
+            "name": "python@3.15",
+            "full_name": "python@3.15",
+            "versions": { "stable": "3.15.3", "bottle": true },
+            "post_install_defined": true,
+            "post_install_steps": [
+                {
+                    "paths": [
+                        {
+                            "base": "frameworks",
+                            "path": "Python.framework/Versions/{{version.major_minor}}/lib/python{{version.major_minor}}/venv/scripts/**/*"
+                        }
+                    ],
+                    "permissions": "u+w",
+                    "non_recursive": true,
+                    "guards": [{ "condition": "on", "value": "macos", "id": "1" }],
+                    "type": "set_permissions"
+                },
+                {
+                    "paths": [
+                        {
+                            "base": "lib",
+                            "path": "python{{version.major_minor}}/venv/scripts/**/*"
+                        }
+                    ],
+                    "permissions": "u+w",
+                    "non_recursive": true,
+                    "guards": [{ "condition": "on", "value": "linux", "id": "2" }],
+                    "type": "set_permissions"
+                }
+            ]
+        });
+
+        let rec = parse_formula_json_value(&val).unwrap();
+        let meta = rec.homebrew_formula.as_ref().unwrap();
+        run_post_install_steps(meta, "python@3.15", &prefix, &root_abs).unwrap();
+
+        assert_ne!(fs::metadata(&f1).unwrap().permissions().mode() & 0o200, 0);
+        assert_ne!(fs::metadata(&f2).unwrap().permissions().mode() & 0o200, 0);
+    }
+
+    #[test]
+    fn test_post_install_steps_node_copy_dir_remove_if_exists_and_brace_glob_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let root_abs = prefix.join("pkg/node/25.0.0");
+        let npm_libexec = root_abs.join("libexec/lib/node_modules/npm");
+        fs::create_dir_all(npm_libexec.join("bin")).unwrap();
+        fs::create_dir_all(npm_libexec.join("man/man1")).unwrap();
+        fs::write(npm_libexec.join("bin/npm-cli.js"), b"npm-cli").unwrap();
+        fs::write(npm_libexec.join("bin/npx-cli.js"), b"npx-cli").unwrap();
+        fs::write(npm_libexec.join("man/man1/npm.1"), b"npm man").unwrap();
+        fs::write(npm_libexec.join("man/man1/npx.1"), b"npx man").unwrap();
+        fs::write(npm_libexec.join("man/man1/package-json.1"), b"pkg man").unwrap();
+        fs::write(npm_libexec.join("man/man1/other.1"), b"other man").unwrap();
+
+        // Pre-existing npm directory that should be removed by guarded remove step
+        let stale_npm = prefix.join("lib/node_modules/npm");
+        fs::create_dir_all(&stale_npm).unwrap();
+        fs::write(stale_npm.join("stale.txt"), b"old").unwrap();
+
+        let val = serde_json::json!({
+            "name": "node",
+            "full_name": "node",
+            "versions": { "stable": "25.0.0", "bottle": true },
+            "post_install_defined": true,
+            "post_install_steps": [
+                { "path": { "path": "{{HOMEBREW_PREFIX}}/lib/node_modules" }, "type": "mkdir_p" },
+                { "path": { "path": "{{HOMEBREW_PREFIX}}/share/man/man1" }, "type": "mkdir_p" },
+                {
+                    "paths": [{ "path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm" }],
+                    "recursive": true,
+                    "guards": [{ "path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm", "condition": "if_exists", "id": "1" }],
+                    "type": "remove"
+                },
+                {
+                    "source": { "path": "{{libexec}}/lib/node_modules/npm" },
+                    "target": { "path": "{{HOMEBREW_PREFIX}}/lib/node_modules" },
+                    "recursive": true,
+                    "type": "copy"
+                },
+                {
+                    "source": { "path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm/bin/npm-cli.js" },
+                    "target": { "path": "{{bin}}/npm" },
+                    "force": true,
+                    "type": "symlink"
+                },
+                {
+                    "source": { "path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm/bin/npx-cli.js" },
+                    "target": { "path": "{{bin}}/npx" },
+                    "force": true,
+                    "type": "symlink"
+                },
+                {
+                    "source": { "path": "{{HOMEBREW_PREFIX}}/lib/node_modules/npm/man/man1/{npm,npx,package-}*" },
+                    "target": { "path": "{{HOMEBREW_PREFIX}}/share/man/man1" },
+                    "force": true,
+                    "source_glob": true,
+                    "type": "symlink"
+                }
+            ]
+        });
+
+        let rec = parse_formula_json_value(&val).unwrap();
+        let meta = rec.homebrew_formula.as_ref().unwrap();
+        let exposed = run_post_install_steps_tracking(meta, "node", &prefix, &root_abs).unwrap();
+
+        assert!(!stale_npm.join("stale.txt").exists());
+        assert_eq!(
+            fs::read(prefix.join("lib/node_modules/npm/bin/npm-cli.js")).unwrap(),
+            b"npm-cli"
+        );
+        assert!(prefix.join("bin/npm").is_symlink());
+        assert!(prefix.join("bin/npx").is_symlink());
+        assert!(prefix.join("share/man/man1/npm.1").is_symlink());
+        assert!(prefix.join("share/man/man1/npx.1").is_symlink());
+        assert!(prefix.join("share/man/man1/package-json.1").is_symlink());
+        assert!(!prefix.join("share/man/man1/other.1").exists());
+        assert!(exposed.contains(&"bin/npm".to_string()));
+        assert!(exposed.contains(&"bin/npx".to_string()));
+        assert!(exposed.contains(&"share/man/man1/npm.1".to_string()));
     }
 }

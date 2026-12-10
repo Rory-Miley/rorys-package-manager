@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.6.5] - 2026-12-10
+
+### Fixed
+- **Full Homebrew Declarative `post_install_steps` Support (`src/tool_installer.rs`)**:
+  - Added support for plural `"paths": [...]` arrays (fixing `Missing path in post_install_step` errors on formulae like `python@3.15` and `node`), additional `"base"` path roots (`frameworks`, `lib`, `share`, `pkgshare`, `include`, `sbin`, `opt_prefix`), and version template placeholders (`{{version}}`, `{{version.major_minor}}`, `{{version.major}}`).
+  - Added step guard evaluation (`on: macos/linux/arm/intel`, `if_exists`, `if_not_exists`/`unless_exists`), POSIX symbolic permissions (`u+w`, `a+x`, `go-w`, etc.), recursive directory copies into existing target directories (e.g. `node`'s `npm` tree), and brace/glob wildcard expansion (`**/*`, `{npm,npx,package-}*`) for `set_permissions` and `source_glob` symlinks while tracking exposed `bin/`/`sbin/`/`share/` links in `installed_files`.
+
+---
+
 ## [0.6.4] - 2026-12-10
 
 ### Added & Fixed
