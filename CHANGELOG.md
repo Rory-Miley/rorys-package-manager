@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.8.0] - 2026-12-10
+
+### Added
+- **3-Way Concurrent Package Downloads (`src/installer.rs`, `src/network.rs`, `src/progress.rs`)**: Multi-package batches in `rpm upgrade`, `rpm install`, and `rpm migrate --tools` now download up to 3 packages concurrently with 3 live `ORANGE` progress bars below permanently committed `TreeTranscript` items, single-pass SHA-256 verification and atomic `.part` staging promotion per worker, clean staging pre-purge before worker start, and original topological ordering preserved for installation.
+- **Cyan `rpm update` Progress Bar (`src/progress.rs`, `src/cli.rs`)**: Replaced the plain `Checking (x/Y)` text line in `rpm update` with a `SLATE_CYAN` live progress bar (`UpdateProgress`) respecting the half-screen width cap and keeping stable bar geometry across short/long package names.
+- **Unit Tests & Interactive UI Simulation**: Added unit tests covering `< 3` and `3`-way bounded concurrency, order preservation, error isolation, streaming hash/cleanup, multi-bar slot rendering, cyan update bar rendering, and the opt-in `test_visual_demo_ui_simulation` live terminal demo.
+
 ## [0.7.1] - 2026-12-10
 
 ### Changed

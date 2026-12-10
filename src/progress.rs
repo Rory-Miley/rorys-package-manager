@@ -663,6 +663,324 @@ impl<'a> InstallProgress<'a> {
     }
 }
 
+fn truncate_label(name: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = name.chars().count();
+    if count <= max_chars {
+        name.to_string()
+    } else {
+        let mut s: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Renders a single cyan progress bar line for `rpm update` package checking.
+pub fn render_update_progress_line(
+    completed: usize,
+    total: usize,
+    current_name: Option<&str>,
+    term_width: usize,
+) -> String {
+    render_update_progress_line_capped(
+        completed,
+        total,
+        current_name,
+        term_width,
+        get_half_screen_max_columns(),
+    )
+}
+
+/// Renders a single cyan progress bar line for `rpm update` with an explicit `max_line_width` cap.
+pub fn render_update_progress_line_capped(
+    completed: usize,
+    total: usize,
+    current_name: Option<&str>,
+    term_width: usize,
+    max_line_width: usize,
+) -> String {
+    const LABEL_SLOT_WIDTH: usize = 20;
+    let indent = "  ";
+    let indent_width = indent.len();
+
+    let is_done = total > 0 && completed >= total;
+    let pct = if total > 0 {
+        ((completed as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let prefix = if is_done {
+        "\x1b[32m✓\x1b[0m 100%".to_string()
+    } else {
+        format!("{:>5.0}%", pct)
+    };
+    let prefix_width = visible_width(&prefix);
+
+    let count_digits = total.max(1).to_string().len();
+    let count_str = format!("{:>w$}/{}", completed.min(total), total, w = count_digits);
+    let full_right_budget = count_str.len() + 3 + LABEL_SLOT_WIDTH;
+
+    let effective_width = term_width.min(max_line_width);
+    let max_avail = effective_width.saturating_sub(1);
+
+    let full_overhead = indent_width + 4 + prefix_width + full_right_budget;
+    let count_overhead = indent_width + 4 + prefix_width + count_str.len();
+
+    let (right_text, bar_len) = if max_avail >= full_overhead + 8 {
+        let bar = max_avail - full_overhead;
+        let label_part = match current_name {
+            Some(name) => format!("{} • {}", count_str, truncate_label(name, LABEL_SLOT_WIDTH)),
+            None => count_str,
+        };
+        (label_part, bar)
+    } else if max_avail >= count_overhead + 5 {
+        let bar = max_avail - count_overhead;
+        (count_str, bar)
+    } else {
+        let minimal_overhead = indent_width + 2 + prefix_width;
+        let bar = max_avail.saturating_sub(minimal_overhead).max(3);
+        (String::new(), bar)
+    };
+
+    let ratio = if is_done {
+        1.0
+    } else if total > 0 {
+        (completed as f64 / total as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let filled_len = ((ratio * bar_len as f64).round() as usize).min(bar_len);
+    let unfilled_len = bar_len - filled_len;
+    let bar_content = format!(
+        "{}{}{}{}{}",
+        SLATE_CYAN,
+        "█".repeat(filled_len),
+        DIM_GREY,
+        "░".repeat(unfilled_len),
+        RESET
+    );
+
+    if right_text.is_empty() {
+        format!("{}{} {}[{}]{}", indent, prefix, DIM_GREY, bar_content, RESET)
+    } else {
+        format!(
+            "{}{} {}[{}{}] {}{}",
+            indent, prefix, DIM_GREY, bar_content, DIM_GREY, right_text, RESET
+        )
+    }
+}
+
+/// Live terminal progress bar for `rpm update` package checks (rendered in cyan).
+pub struct UpdateProgress {
+    total: usize,
+    is_terminal: bool,
+    last_term_width: usize,
+    last_rendered_width: usize,
+}
+
+impl UpdateProgress {
+    pub fn new(total: usize) -> Self {
+        Self {
+            total,
+            is_terminal: io::stdout().is_terminal(),
+            last_term_width: get_terminal_width(),
+            last_rendered_width: 0,
+        }
+    }
+
+    pub fn set_current(&mut self, completed: usize, name: &str) {
+        if !self.is_terminal {
+            return;
+        }
+        let term_width = get_terminal_width();
+        let rendered = render_update_progress_line(completed, self.total, Some(name), term_width);
+        if self.last_rendered_width > 0 && term_width < self.last_term_width {
+            let extra_rows = self.last_rendered_width.saturating_sub(1) / term_width;
+            if extra_rows > 0 {
+                clear_wrapped_rows(extra_rows);
+            }
+        }
+        self.last_rendered_width = visible_width(&rendered);
+        self.last_term_width = term_width;
+        print!("\r\x1b[K{}", rendered);
+        let _ = io::stdout().flush();
+    }
+
+    pub fn clear(&mut self) {
+        if !self.is_terminal {
+            return;
+        }
+        let term_width = get_terminal_width();
+        if self.last_rendered_width > 0 && term_width < self.last_term_width {
+            let extra_rows = self.last_rendered_width.saturating_sub(1) / term_width;
+            if extra_rows > 0 {
+                clear_wrapped_rows(extra_rows);
+            }
+        }
+        print!("\r\x1b[K");
+        let _ = io::stdout().flush();
+        self.last_rendered_width = 0;
+    }
+}
+
+/// State for an actively streaming concurrent download slot rendered below completed tree items.
+#[derive(Debug, Clone)]
+pub struct ActiveDownloadSlot {
+    pub task_idx: usize,
+    pub header_suffix: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub start_time: Instant,
+    pub last_sample_time: Instant,
+    pub last_sample_bytes: u64,
+    pub smoothed_speed: f64,
+    pub marquee_pos: usize,
+}
+
+impl ActiveDownloadSlot {
+    pub fn new(task_idx: usize, header_suffix: String) -> Self {
+        let now = Instant::now();
+        Self {
+            task_idx,
+            header_suffix,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            start_time: now,
+            last_sample_time: now,
+            last_sample_bytes: 0,
+            smoothed_speed: 0.0,
+            marquee_pos: 0,
+        }
+    }
+
+    pub fn record_progress(&mut self, downloaded_bytes: u64, total_bytes: Option<u64>, now: Instant) {
+        self.downloaded_bytes = downloaded_bytes;
+        if total_bytes.is_some() {
+            self.total_bytes = total_bytes;
+        }
+        let delta = now.duration_since(self.last_sample_time);
+        if delta >= Duration::from_millis(50) {
+            let delta_secs = delta.as_secs_f64();
+            let delta_bytes = downloaded_bytes.saturating_sub(self.last_sample_bytes) as f64;
+            let instant_speed = if delta_secs > 0.0 {
+                delta_bytes / delta_secs
+            } else {
+                0.0
+            };
+            self.smoothed_speed = if self.smoothed_speed == 0.0 {
+                instant_speed
+            } else {
+                0.7 * self.smoothed_speed + 0.3 * instant_speed
+            };
+            self.last_sample_time = now;
+            self.last_sample_bytes = downloaded_bytes;
+        }
+    }
+}
+
+/// Counts total physical terminal rows occupied by lines of `line_widths` at `term_width`.
+pub fn count_physical_rows(line_widths: &[usize], term_width: usize) -> usize {
+    let tw = term_width.max(1);
+    line_widths
+        .iter()
+        .map(|&w| if w == 0 { 1 } else { (w - 1) / tw + 1 })
+        .sum()
+}
+
+/// Renders headers and live orange bars for active concurrent download slots.
+pub fn render_active_download_slots(
+    slots: &mut [ActiveDownloadSlot],
+    has_more_queued: bool,
+    term_width: usize,
+    max_line_width: usize,
+) -> Vec<String> {
+    let mut lines = Vec::with_capacity(slots.len() * 2);
+    let slot_count = slots.len();
+    for (slot_i, slot) in slots.iter_mut().enumerate() {
+        let branch = if !has_more_queued && slot_i + 1 == slot_count {
+            "└─"
+        } else {
+            "├─"
+        };
+        lines.push(format!(
+            "  \x1b[38;2;90;90;90m{}\x1b[0m {}",
+            branch, slot.header_suffix
+        ));
+        lines.push(render_colored_progress_line_capped(
+            slot.downloaded_bytes,
+            slot.total_bytes,
+            slot.smoothed_speed,
+            slot.start_time.elapsed(),
+            false,
+            &mut slot.marquee_pos,
+            term_width,
+            max_line_width,
+            ORANGE,
+            TREE_TRUNK_INDENT,
+        ));
+    }
+    lines
+}
+
+/// Manages the live multi-slot active download region below completed `TreeTranscript` entries.
+pub struct MultiDownloadDisplay {
+    is_terminal: bool,
+    prev_line_widths: Vec<usize>,
+}
+
+impl Default for MultiDownloadDisplay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiDownloadDisplay {
+    pub fn new() -> Self {
+        Self {
+            is_terminal: io::stdout().is_terminal(),
+            prev_line_widths: Vec::new(),
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.is_terminal
+    }
+
+    pub fn clear_active_region(&mut self) {
+        if !self.is_terminal || self.prev_line_widths.is_empty() {
+            return;
+        }
+        let rows = count_physical_rows(&self.prev_line_widths, get_terminal_width());
+        print!("\x1b[{}A\r\x1b[J", rows);
+        let _ = io::stdout().flush();
+        self.prev_line_widths.clear();
+    }
+
+    pub fn redraw_active_slots(&mut self, slots: &mut [ActiveDownloadSlot], has_more_queued: bool) {
+        if !self.is_terminal {
+            return;
+        }
+        self.clear_active_region();
+        if slots.is_empty() {
+            return;
+        }
+        let term_width = get_terminal_width();
+        let lines = render_active_download_slots(
+            slots,
+            has_more_queued,
+            term_width,
+            get_half_screen_max_columns(),
+        );
+        self.prev_line_widths = lines.iter().map(|l| visible_width(l)).collect();
+        for line in &lines {
+            print!("{}\n", line);
+        }
+        let _ = io::stdout().flush();
+    }
+}
+
 /// Renders a single formatted download progress line (orange) fitting strictly within `term_width - 1` columns.
 pub fn render_progress_line(
     downloaded: u64,
@@ -1449,6 +1767,81 @@ mod tests {
         assert_eq!(width_of(&l100), width_of(&l160));
         assert_eq!(width_of(&l160), width_of(&l260));
         assert_eq!(bar_len_of(&l260), bar_len_of(&inst260));
+    }
+
+    #[test]
+    fn test_render_update_progress_line_uses_slate_cyan_respects_cap_and_stable_width() {
+        let short = render_update_progress_line_capped(3, 21, Some("Zed"), 240, 96);
+        let long = render_update_progress_line_capped(
+            3,
+            21,
+            Some("Mozilla Thunderbird Extended"),
+            240,
+            96,
+        );
+        let done = render_update_progress_line_capped(21, 21, Some("Zed"), 240, 96);
+
+        assert!(short.contains(SLATE_CYAN));
+        assert!(!short.contains(ORANGE));
+        assert!(visible_width(&short) <= 96);
+        assert!(visible_width(&long) <= 96);
+        assert!(long.contains('…'));
+        assert!(done.contains('✓') && done.contains("100%"));
+
+        let strip_ansi = |s: &str| -> String {
+            let mut out = String::new();
+            let mut esc = false;
+            for c in s.chars() {
+                if c == '\x1b' {
+                    esc = true;
+                } else if esc {
+                    if c.is_ascii_alphabetic() {
+                        esc = false;
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let p_short = strip_ansi(&short);
+        let p_long = strip_ansi(&long);
+        assert_eq!(p_short.find('['), p_long.find('['));
+        assert_eq!(p_short.find(']'), p_long.find(']'));
+    }
+
+    #[test]
+    fn test_render_active_download_slots_three_concurrent_bars() {
+        let mut slots = vec![
+            ActiveDownloadSlot::new(0, "Discord [0.0.427]".to_string()),
+            ActiveDownloadSlot::new(1, "Zed [1.32.0]".to_string()),
+            ActiveDownloadSlot::new(2, "Ghostty [1.4.0]".to_string()),
+        ];
+        slots[0].record_progress(10_000_000, Some(40_000_000), Instant::now());
+        slots[1].record_progress(20_000_000, Some(40_000_000), Instant::now());
+
+        let queued_lines = render_active_download_slots(&mut slots, true, 200, 100);
+        assert_eq!(queued_lines.len(), 6);
+        assert!(queued_lines[0].contains("├─"));
+        assert!(queued_lines[2].contains("├─"));
+        assert!(queued_lines[4].contains("├─"));
+        for bar_idx in [1, 3, 5] {
+            assert!(queued_lines[bar_idx].contains(ORANGE));
+            assert!(visible_width(&queued_lines[bar_idx]) <= 100);
+        }
+
+        let tail_lines = render_active_download_slots(&mut slots, false, 200, 100);
+        assert_eq!(tail_lines.len(), 6);
+        assert!(tail_lines[0].contains("├─"));
+        assert!(tail_lines[2].contains("├─"));
+        assert!(tail_lines[4].contains("└─"));
+    }
+
+    #[test]
+    fn test_count_physical_rows_accounts_for_wrapping() {
+        assert_eq!(count_physical_rows(&[40, 60], 80), 2);
+        assert_eq!(count_physical_rows(&[40, 60], 50), 3);
+        assert_eq!(count_physical_rows(&[0], 80), 1);
     }
 }
 

@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Component, Path};
-use std::time::Duration;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize, Debug)]
 struct GitHubAsset {
@@ -560,6 +560,24 @@ pub fn download_file_with_hash(
     )
 }
 
+fn ghcr_auth_headers(url: &str) -> &'static [(&'static str, &'static str)] {
+    if url.contains("ghcr.io/v2/homebrew/") {
+        &[("Authorization", "Bearer QQ==")]
+    } else {
+        &[]
+    }
+}
+
+fn part_path_for(destination_path: &Path) -> PathBuf {
+    destination_path.with_extension(format!(
+        "{}.part",
+        destination_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bin")
+    ))
+}
+
 /// Downloads a file within a tree layout with a specified indent and optional `TreeTranscript`.
 /// Automatically attaches `Authorization: Bearer QQ==` when fetching Homebrew GHCR bottle blobs.
 pub fn download_file_with_hash_in_tree(
@@ -569,16 +587,11 @@ pub fn download_file_with_hash_in_tree(
     indent: &'static str,
     transcript: Option<&mut crate::progress::TreeTranscript>,
 ) -> Result<(String, crate::progress::DownloadSummary), String> {
-    let extra: &[(&str, &str)] = if url.contains("ghcr.io/v2/homebrew/") {
-        &[("Authorization", "Bearer QQ==")]
-    } else {
-        &[]
-    };
     download_file_with_headers_in_tree(
         url,
         destination_path,
         expected_sha256,
-        extra,
+        ghcr_auth_headers(url),
         indent,
         transcript,
     )
@@ -622,13 +635,7 @@ pub fn download_file_with_headers_in_tree(
     let total_bytes = response.content_length();
     let mut progress = crate::progress::DownloadProgress::with_tree(total_bytes, indent, transcript);
 
-    let part_path = destination_path.with_extension(format!(
-        "{}.part",
-        destination_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("bin")
-    ));
+    let part_path = part_path_for(destination_path);
 
     let mut dest_file = File::create(&part_path)
         .map_err(|e| format!("Failed to create local staging file: {}", e))?;
@@ -668,6 +675,149 @@ pub fn download_file_with_headers_in_tree(
         .map_err(|e| format!("Failed to finalize downloaded file: {}", e))?;
 
     Ok((calculated_hash, summary))
+}
+
+/// Streams bytes from `reader` into a `.part` staging file while computing SHA-256 in a single
+/// pass, reports `(downloaded_bytes, total_bytes)` via `on_progress`, verifies `expected_sha256`,
+/// and atomically renames the `.part` file to `destination_path`.
+pub(crate) fn stream_reader_to_file_with_hash_callback<R, F>(
+    mut reader: R,
+    total_bytes: Option<u64>,
+    destination_path: &Path,
+    expected_sha256: Option<&str>,
+    mut on_progress: F,
+) -> Result<(String, u64, Option<u64>, Duration), String>
+where
+    R: Read,
+    F: FnMut(u64, Option<u64>),
+{
+    if let Some(parent) = destination_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create download directory: {}", e))?;
+    }
+
+    let part_path = part_path_for(destination_path);
+    let mut dest_file = File::create(&part_path)
+        .map_err(|e| format!("Failed to create local staging file: {}", e))?;
+
+    let start_time = Instant::now();
+    on_progress(0, total_bytes);
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 32768];
+    let mut downloaded_bytes: u64 = 0;
+
+    loop {
+        let bytes_read = match reader.read(&mut buffer) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(dest_file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!("Stream read error: {}", e));
+            }
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read]);
+        if let Err(e) = dest_file.write_all(&buffer[..bytes_read]) {
+            drop(dest_file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("Stream write error: {}", e));
+        }
+        downloaded_bytes += bytes_read as u64;
+        on_progress(downloaded_bytes, total_bytes);
+    }
+
+    if let Err(e) = dest_file.flush() {
+        drop(dest_file);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Stream write error: {}", e));
+    }
+    drop(dest_file);
+
+    let calculated_hash = format!("{:x}", hasher.finalize());
+
+    if let Some(expected) = expected_sha256 {
+        if !calculated_hash.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!(
+                "SHA-256 integrity check failed!\n  Expected:   {}\n  Calculated: {}\nDeleted corrupt file.",
+                expected, calculated_hash
+            ));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&part_path, destination_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Failed to finalize downloaded file: {}", e));
+    }
+
+    Ok((calculated_hash, downloaded_bytes, total_bytes, start_time.elapsed()))
+}
+
+/// Streams a URL to `destination_path` with custom headers and single-pass SHA-256 verification,
+/// reporting progress updates through `on_progress` without writing directly to stdout.
+pub fn download_file_with_headers_callback<F>(
+    url: &str,
+    destination_path: &Path,
+    expected_sha256: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    on_progress: F,
+) -> Result<(String, u64, Option<u64>, Duration), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("Failed to create download client: {}", e))?;
+
+    let mut req = client
+        .get(url)
+        .header("User-Agent", "rorys-package-manager-cli");
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    let response = req
+        .send()
+        .map_err(|e| format!("Download request failed: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "Server returned HTTP error code: {}",
+            response.status()
+        ));
+    }
+
+    let total_bytes = response.content_length();
+    stream_reader_to_file_with_hash_callback(
+        response,
+        total_bytes,
+        destination_path,
+        expected_sha256,
+        on_progress,
+    )
+}
+
+/// Streams a URL to `destination_path` with single-pass SHA-256 verification and progress callbacks,
+/// automatically attaching Homebrew GHCR bearer auth headers when needed.
+pub fn download_file_with_hash_callback<F>(
+    url: &str,
+    destination_path: &Path,
+    expected_sha256: Option<&str>,
+    on_progress: F,
+) -> Result<(String, u64, Option<u64>, Duration), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    download_file_with_headers_callback(
+        url,
+        destination_path,
+        expected_sha256,
+        ghcr_auth_headers(url),
+        on_progress,
+    )
 }
 
 /// Backwards-compatible download without explicit expected hash.
@@ -1289,6 +1439,51 @@ mod tests {
         assert!(parse_github_raw_symlink_target("../evil.toml").is_none());
         assert!(parse_github_raw_symlink_target("sub/file.toml").is_none());
         assert!(parse_github_raw_symlink_target("").is_none());
+    }
+
+    #[test]
+    fn test_stream_reader_to_file_with_hash_callback_verifies_and_cleans_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = b"hello concurrent rpm streaming download";
+        let expected_sha = format!("{:x}", Sha256::digest(payload));
+
+        let ok_dest = tmp.path().join("nested/ok.tar.gz");
+        let ok_part = part_path_for(&ok_dest);
+        let mut updates = Vec::new();
+        let (hash, bytes, total, _elapsed) = stream_reader_to_file_with_hash_callback(
+            std::io::Cursor::new(payload),
+            Some(payload.len() as u64),
+            &ok_dest,
+            Some(&expected_sha),
+            |dl, tot| updates.push((dl, tot)),
+        )
+        .unwrap();
+
+        assert_eq!(hash, expected_sha);
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(total, Some(payload.len() as u64));
+        assert_eq!(updates.first().copied(), Some((0, Some(payload.len() as u64))));
+        assert_eq!(
+            updates.last().copied(),
+            Some((payload.len() as u64, Some(payload.len() as u64)))
+        );
+        assert_eq!(std::fs::read(&ok_dest).unwrap(), payload);
+        assert!(!ok_part.exists());
+
+        // Mismatch removes .part and leaves final destination absent
+        let bad_dest = tmp.path().join("bad.tar.gz");
+        let bad_part = part_path_for(&bad_dest);
+        let err = stream_reader_to_file_with_hash_callback(
+            std::io::Cursor::new(payload),
+            Some(payload.len() as u64),
+            &bad_dest,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256 integrity check failed"));
+        assert!(!bad_dest.exists());
+        assert!(!bad_part.exists());
     }
 }
 

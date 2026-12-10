@@ -16,7 +16,7 @@ use crate::recipe::{self, PackageType};
 use crate::self_update;
 use crate::tool_installer;
 use crate::version::{self, VersionComparison};
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 
 fn parse_package_type_flag(args: &[String]) -> Result<Option<PackageType>, String> {
     let want_app = args.iter().any(|a| {
@@ -1687,7 +1687,7 @@ fn cmd_update(verbose: bool) -> i32 {
     let mut up_to_date_count: usize = 0;
     let mut unmanaged_update_count: usize = 0;
     let mut default_cards: Vec<UpdateCard> = Vec::new();
-    let is_tty = std::io::stdout().is_terminal();
+    let mut update_progress = progress::UpdateProgress::new(total);
 
     for (idx, (recipe, local_version)) in installed_recipes.into_iter().enumerate() {
         let is_last = idx + 1 == total;
@@ -1698,14 +1698,8 @@ fn cmd_update(verbose: bool) -> i32 {
             "  \x1b[38;2;90;90;90m│\x1b[0m  "
         };
 
-        if !verbose && is_tty {
-            print!(
-                "\r  \x1b[90mChecking ({}/{}) {}...\x1b[0m\x1b[K",
-                idx + 1,
-                total,
-                recipe.name
-            );
-            let _ = std::io::stdout().flush();
+        if !verbose {
+            update_progress.set_current(idx, &recipe.name);
         }
 
         let prev_entry = previous_cache
@@ -1851,10 +1845,7 @@ fn cmd_update(verbose: bool) -> i32 {
     }
 
     if !verbose {
-        if is_tty {
-            print!("\r\x1b[K");
-            let _ = std::io::stdout().flush();
-        }
+        update_progress.clear();
         if !default_cards.is_empty() {
             println!();
             for line in format_update_columns(&default_cards, progress::get_terminal_width()) {

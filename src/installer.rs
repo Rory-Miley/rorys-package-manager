@@ -2,14 +2,21 @@ use crate::cache::{self, CachedApp, UpdateCache};
 use crate::formula;
 use crate::local;
 use crate::network;
-use crate::progress::{InstallProgress, TreeTranscript, TREE_LAST_INDENT, TREE_TRUNK_INDENT};
+use crate::progress::{
+    self, ActiveDownloadSlot, InstallProgress, MultiDownloadDisplay, TreeTranscript,
+    TREE_LAST_INDENT, TREE_TRUNK_INDENT,
+};
 use crate::recipe::{self, CaskBinary, PackageType, Recipe, SourceConfig};
 use crate::tool_installer;
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
 use crate::paths;
 
@@ -27,9 +34,8 @@ pub fn apps_ready_to_upgrade() -> Result<Vec<CachedApp>, String> {
         .collect())
 }
 
-/// Formats a package branch header line inside the Download or Install tree (`├─` / `└─`).
-pub fn format_tree_branch_header(
-    branch: &str,
+/// Formats the package name, version transition, and optional origin badge for a tree branch.
+pub fn format_tree_branch_suffix(
     task: &BatchInstallTask,
     is_upgrade: bool,
     include_origin: bool,
@@ -43,9 +49,20 @@ pub fn format_tree_branch_header(
     } else {
         ""
     };
+    format!("\x1b[1m{}\x1b[0m {}{}", task.name, ver_display, origin)
+}
+
+/// Formats a package branch header line inside the Download or Install tree (`├─` / `└─`).
+pub fn format_tree_branch_header(
+    branch: &str,
+    task: &BatchInstallTask,
+    is_upgrade: bool,
+    include_origin: bool,
+) -> String {
     format!(
-        "  \x1b[38;2;90;90;90m{}\x1b[0m \x1b[1m{}\x1b[0m {}{}",
-        branch, task.name, ver_display, origin
+        "  \x1b[38;2;90;90;90m{}\x1b[0m {}",
+        branch,
+        format_tree_branch_suffix(task, is_upgrade, include_origin)
     )
 }
 /// Represents a single resolved application or CLI tool ready for the two-phase Download → Install tree pipeline.
@@ -485,13 +502,11 @@ pub fn execute_batch_pipeline(
         dl_pkg_word
     ));
 
-    let mut downloaded_items: Vec<(&BatchInstallTask, PathBuf, String)> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    for (idx, task) in tasks.iter().enumerate() {
-        let branch = if idx + 1 == tasks.len() { "└─" } else { "├─" };
-        transcript.println(format_tree_branch_header(branch, task, is_upgrade, true));
-
+    let (downloaded_items, mut errors) = if tasks.len() == 1 {
+        let mut items: Vec<(&BatchInstallTask, PathBuf, String)> = Vec::new();
+        let mut errs: Vec<String> = Vec::new();
+        let task = &tasks[0];
+        transcript.println(format_tree_branch_header("└─", task, is_upgrade, true));
         match download_for_app_in_tree(
             &task.name,
             &task.remote_version,
@@ -503,17 +518,20 @@ pub fn execute_batch_pipeline(
             &mut transcript,
         ) {
             Ok((archive_path, sha256_hash)) => {
-                downloaded_items.push((task, archive_path, sha256_hash));
+                items.push((task, archive_path, sha256_hash));
             }
             Err(e) => {
                 transcript.println(format!(
                     "{}\x1b[31m✗\x1b[0m {}: {}",
                     TREE_TRUNK_INDENT, task.name, e
                 ));
-                errors.push(format!("{}: {}", task.name, e));
+                errs.push(format!("{}: {}", task.name, e));
             }
         }
-    }
+        (items, errs)
+    } else {
+        download_tasks_concurrently(tasks, is_upgrade, verbose, clean, &mut transcript)
+    };
 
     let mut completed_names: Vec<String> = Vec::new();
 
@@ -1392,6 +1410,453 @@ pub fn cleanup_staging(app_query: Option<&str>, verbose: bool) -> Result<(), Str
     Ok(())
 }
 
+fn staging_dest_for_task(name: &str, version: &str, download_url: &str) -> PathBuf {
+    let filename = filename_from_url(download_url);
+    staging_path().join(format!(
+        "{}-{}-{}",
+        sanitize(name),
+        sanitize(version),
+        filename
+    ))
+}
+
+fn purge_cached_payloads_for_app(name: &str, dest: &Path) {
+    let prefix = format!("{}-", sanitize(name).to_lowercase());
+    if let Ok(entries) = fs::read_dir(staging_path()) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.to_lowercase().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_file(dest);
+}
+
+fn try_reuse_cached_payload(dest: &Path, expected_sha256: Option<&str>) -> Option<String> {
+    if !dest.exists() || !dest.is_file() {
+        return None;
+    }
+    let metadata = fs::metadata(dest).ok()?;
+    if metadata.len() == 0 {
+        return None;
+    }
+    let hash = calculate_file_sha256(dest).ok()?;
+    let is_valid = match expected_sha256 {
+        Some(expected) => hash.eq_ignore_ascii_case(expected),
+        None => true,
+    };
+    if is_valid {
+        Some(hash)
+    } else {
+        let _ = fs::remove_file(dest);
+        None
+    }
+}
+
+#[derive(Debug)]
+enum DownloadEvent {
+    Started {
+        task_idx: usize,
+    },
+    Progress {
+        task_idx: usize,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    FinishedCached {
+        task_idx: usize,
+        dest: PathBuf,
+        hash: String,
+    },
+    FinishedDownload {
+        task_idx: usize,
+        dest: PathBuf,
+        hash: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        elapsed: Duration,
+    },
+    Failed {
+        task_idx: usize,
+        error: String,
+    },
+}
+
+fn run_concurrent_download_workers<F, H>(
+    task_count: usize,
+    max_concurrency: usize,
+    worker_fn: F,
+    mut on_event: H,
+) where
+    F: Fn(usize, &mpsc::Sender<DownloadEvent>) + Sync,
+    H: FnMut(Option<DownloadEvent>),
+{
+    if task_count == 0 {
+        return;
+    }
+    let next_idx = AtomicUsize::new(0);
+    let worker_count = task_count.min(max_concurrency.max(1));
+    let (tx, rx) = mpsc::channel::<DownloadEvent>();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let worker_tx = tx.clone();
+            let queue = &next_idx;
+            let f = &worker_fn;
+            scope.spawn(move || loop {
+                let idx = queue.fetch_add(1, Ordering::Relaxed);
+                if idx >= task_count {
+                    break;
+                }
+                f(idx, &worker_tx);
+            });
+        }
+        drop(tx);
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ev) => {
+                    on_event(Some(ev));
+                    while let Ok(queued) = rx.try_recv() {
+                        on_event(Some(queued));
+                    }
+                    on_event(None);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    on_event(None);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    on_event(None);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn download_tasks_concurrently<'a>(
+    tasks: &'a [BatchInstallTask],
+    is_upgrade: bool,
+    verbose: bool,
+    clean: bool,
+    transcript: &mut TreeTranscript,
+) -> (Vec<(&'a BatchInstallTask, PathBuf, String)>, Vec<String>) {
+    let dests: Vec<PathBuf> = tasks
+        .iter()
+        .map(|t| staging_dest_for_task(&t.name, &t.remote_version, &t.download_url))
+        .collect();
+
+    if clean {
+        for (task, dest) in tasks.iter().zip(&dests) {
+            purge_cached_payloads_for_app(&task.name, dest);
+        }
+    }
+
+    download_tasks_concurrently_with(
+        tasks,
+        is_upgrade,
+        verbose,
+        clean,
+        transcript,
+        |task_idx, tx| {
+            let task = &tasks[task_idx];
+            let dest = &dests[task_idx];
+
+            if !clean {
+                if let Some(hash) =
+                    try_reuse_cached_payload(dest, task.expected_sha256.as_deref())
+                {
+                    let _ = tx.send(DownloadEvent::FinishedCached {
+                        task_idx,
+                        dest: dest.clone(),
+                        hash,
+                    });
+                    return;
+                }
+            }
+
+            let _ = tx.send(DownloadEvent::Started { task_idx });
+            let mut last_sent: Option<Instant> = None;
+            let res = network::download_file_with_hash_callback(
+                &task.download_url,
+                dest,
+                task.expected_sha256.as_deref(),
+                |downloaded_bytes, total_bytes| {
+                    let should_send = downloaded_bytes == 0
+                        || last_sent
+                            .map(|t| t.elapsed() >= Duration::from_millis(40))
+                            .unwrap_or(true);
+                    if should_send {
+                        last_sent = Some(Instant::now());
+                        let _ = tx.send(DownloadEvent::Progress {
+                            task_idx,
+                            downloaded_bytes,
+                            total_bytes,
+                        });
+                    }
+                },
+            );
+
+            match res {
+                Ok((hash, downloaded_bytes, total_bytes, elapsed)) => {
+                    let _ = tx.send(DownloadEvent::FinishedDownload {
+                        task_idx,
+                        dest: dest.clone(),
+                        hash,
+                        downloaded_bytes,
+                        total_bytes,
+                        elapsed,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(DownloadEvent::Failed { task_idx, error });
+                }
+            }
+        },
+    )
+}
+
+fn download_tasks_concurrently_with<'a, F>(
+    tasks: &'a [BatchInstallTask],
+    is_upgrade: bool,
+    verbose: bool,
+    clean: bool,
+    transcript: &mut TreeTranscript,
+    worker_fn: F,
+) -> (Vec<(&'a BatchInstallTask, PathBuf, String)>, Vec<String>)
+where
+    F: Fn(usize, &mpsc::Sender<DownloadEvent>) + Sync,
+{
+    let mut display = MultiDownloadDisplay::new();
+    let mut active_slots: Vec<ActiveDownloadSlot> = Vec::new();
+    let mut results: Vec<Option<Result<(PathBuf, String), String>>> = vec![None; tasks.len()];
+    let mut completed_count: usize = 0;
+    let mut dirty = false;
+    let mut last_draw = Instant::now()
+        .checked_sub(Duration::from_millis(50))
+        .unwrap_or_else(Instant::now);
+    let total_tasks = tasks.len();
+    let is_tty = std::io::stdout().is_terminal();
+
+    run_concurrent_download_workers(
+        total_tasks,
+        MAX_CONCURRENT_DOWNLOADS,
+        worker_fn,
+        |maybe_ev| match maybe_ev {
+            Some(DownloadEvent::Started { task_idx }) => {
+                active_slots.push(ActiveDownloadSlot::new(
+                    task_idx,
+                    format_tree_branch_suffix(&tasks[task_idx], is_upgrade, true),
+                ));
+                dirty = true;
+            }
+            Some(DownloadEvent::Progress {
+                task_idx,
+                downloaded_bytes,
+                total_bytes,
+            }) => {
+                if let Some(slot) = active_slots.iter_mut().find(|s| s.task_idx == task_idx) {
+                    slot.record_progress(downloaded_bytes, total_bytes, Instant::now());
+                    dirty = true;
+                }
+            }
+            Some(DownloadEvent::FinishedCached {
+                task_idx,
+                dest,
+                hash,
+            }) => {
+                active_slots.retain(|s| s.task_idx != task_idx);
+                display.clear_active_region();
+                completed_count += 1;
+                let branch = if completed_count == total_tasks {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                transcript.println(format_tree_branch_header(
+                    branch,
+                    &tasks[task_idx],
+                    is_upgrade,
+                    true,
+                ));
+                if verbose {
+                    transcript.println(format!(
+                        "{}📦 Using cached payload: {}",
+                        TREE_TRUNK_INDENT,
+                        dest.display()
+                    ));
+                    transcript.println(format!(
+                        "{}🔒 SHA-256 Verified: \x1b[32m{}\x1b[0m",
+                        TREE_TRUNK_INDENT, hash
+                    ));
+                } else {
+                    transcript.println(format!("{}📦 Using cached payload", TREE_TRUNK_INDENT));
+                }
+                results[task_idx] = Some(Ok((dest, hash)));
+                let has_more_queued = completed_count + active_slots.len() < total_tasks;
+                display.redraw_active_slots(&mut active_slots, has_more_queued);
+                last_draw = Instant::now();
+                dirty = false;
+            }
+            Some(DownloadEvent::FinishedDownload {
+                task_idx,
+                dest,
+                hash,
+                downloaded_bytes,
+                total_bytes,
+                elapsed,
+            }) => {
+                active_slots.retain(|s| s.task_idx != task_idx);
+                display.clear_active_region();
+                completed_count += 1;
+                let task = &tasks[task_idx];
+                let branch = if completed_count == total_tasks {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                transcript.println(format_tree_branch_header(branch, task, is_upgrade, true));
+                if clean {
+                    if verbose {
+                        transcript.println(format!(
+                            "{}🧹 Clean install requested: removed cached payload(s) for {}",
+                            TREE_TRUNK_INDENT, task.name
+                        ));
+                    } else {
+                        transcript.println(format!(
+                            "{}🧹 Clean install: purging cached payload",
+                            TREE_TRUNK_INDENT
+                        ));
+                    }
+                }
+                if verbose {
+                    transcript.println(format!(
+                        "{}📥 Fetching payload from {}",
+                        TREE_TRUNK_INDENT, task.download_url
+                    ));
+                    transcript.println(format!(
+                        "{}📂 Staging path: {}",
+                        TREE_TRUNK_INDENT,
+                        dest.display()
+                    ));
+                    if let Some(ref exp) = task.expected_sha256 {
+                        transcript.println(format!(
+                            "{}🔒 Expected SHA-256: \x1b[90m{}\x1b[0m",
+                            TREE_TRUNK_INDENT, exp
+                        ));
+                    }
+                }
+
+                if is_tty {
+                    let term_width = progress::get_terminal_width();
+                    let speed = if elapsed.as_secs_f64() > 0.0 {
+                        downloaded_bytes as f64 / elapsed.as_secs_f64()
+                    } else {
+                        0.0
+                    };
+                    let mut marquee = 0;
+                    let bar_line = progress::render_colored_progress_line(
+                        downloaded_bytes,
+                        total_bytes,
+                        speed,
+                        elapsed,
+                        true,
+                        &mut marquee,
+                        term_width,
+                        progress::ORANGE,
+                        TREE_TRUNK_INDENT,
+                    );
+                    let rendered_width = progress::visible_width(&bar_line);
+                    println!("{}", bar_line);
+                    let _ = std::io::stdout().flush();
+                    transcript.push_completed_bar(
+                        downloaded_bytes,
+                        total_bytes,
+                        elapsed,
+                        progress::ORANGE,
+                        TREE_TRUNK_INDENT,
+                        rendered_width,
+                        term_width,
+                    );
+                } else {
+                    let elapsed_secs = elapsed.as_secs_f64().max(0.001);
+                    let mb = downloaded_bytes as f64 / 1_048_576.0;
+                    transcript.println(format!(
+                        "{}✓ Downloaded {:.1} MB in {:.1}s",
+                        TREE_TRUNK_INDENT, mb, elapsed_secs
+                    ));
+                }
+
+                if verbose {
+                    transcript.println(format!(
+                        "{}🔒 Calculated SHA-256: \x1b[32m{}\x1b[0m",
+                        TREE_TRUNK_INDENT, hash
+                    ));
+                }
+                results[task_idx] = Some(Ok((dest, hash)));
+                let has_more_queued = completed_count + active_slots.len() < total_tasks;
+                display.redraw_active_slots(&mut active_slots, has_more_queued);
+                last_draw = Instant::now();
+                dirty = false;
+            }
+            Some(DownloadEvent::Failed { task_idx, error }) => {
+                active_slots.retain(|s| s.task_idx != task_idx);
+                display.clear_active_region();
+                completed_count += 1;
+                let branch = if completed_count == total_tasks {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                transcript.println(format_tree_branch_header(
+                    branch,
+                    &tasks[task_idx],
+                    is_upgrade,
+                    true,
+                ));
+                transcript.println(format!(
+                    "{}\x1b[31m✗\x1b[0m {}: {}",
+                    TREE_TRUNK_INDENT, tasks[task_idx].name, error
+                ));
+                results[task_idx] = Some(Err(format!("{}: {}", tasks[task_idx].name, error)));
+                let has_more_queued = completed_count + active_slots.len() < total_tasks;
+                display.redraw_active_slots(&mut active_slots, has_more_queued);
+                last_draw = Instant::now();
+                dirty = false;
+            }
+            None => {
+                let has_indeterminate = active_slots.iter().any(|s| s.total_bytes.is_none());
+                if !active_slots.is_empty()
+                    && (dirty || has_indeterminate)
+                    && last_draw.elapsed() >= Duration::from_millis(50)
+                {
+                    let has_more_queued = completed_count + active_slots.len() < total_tasks;
+                    display.redraw_active_slots(&mut active_slots, has_more_queued);
+                    last_draw = Instant::now();
+                    dirty = false;
+                }
+            }
+        },
+    );
+
+    display.clear_active_region();
+
+    let mut downloaded_items: Vec<(&'a BatchInstallTask, PathBuf, String)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (task_idx, outcome_opt) in results.into_iter().enumerate() {
+        match outcome_opt {
+            Some(Ok((dest, hash))) => downloaded_items.push((&tasks[task_idx], dest, hash)),
+            Some(Err(err)) => errors.push(err),
+            None => errors.push(format!(
+                "{}: download worker exited without result",
+                tasks[task_idx].name
+            )),
+        }
+    }
+    (downloaded_items, errors)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn download_for_app_in_tree(
     name: &str,
@@ -1404,26 +1869,10 @@ fn download_for_app_in_tree(
     transcript: &mut TreeTranscript,
 ) -> Result<(PathBuf, String), String> {
     ensure_staging()?;
-    let filename = filename_from_url(download_url);
-    let dest = staging_path().join(format!(
-        "{}-{}-{}",
-        sanitize(name),
-        sanitize(version),
-        filename
-    ));
+    let dest = staging_dest_for_task(name, version, download_url);
 
     if clean {
-        // Clean install requested: remove dest and any cached payload for this app
-        let prefix = format!("{}-", sanitize(name).to_lowercase());
-        if let Ok(entries) = fs::read_dir(staging_path()) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if fname.to_lowercase().starts_with(&prefix) {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-        let _ = fs::remove_file(&dest);
+        purge_cached_payloads_for_app(name, &dest);
         if verbose {
             transcript.println(format!(
                 "{}🧹 Clean install requested: removed cached payload(s) for {}",
@@ -1435,37 +1884,21 @@ fn download_for_app_in_tree(
                 bar_indent
             ));
         }
-    } else if dest.exists() && dest.is_file() {
-        if let Ok(metadata) = fs::metadata(&dest) {
-            if metadata.len() > 0 {
-                if let Ok(hash) = calculate_file_sha256(&dest) {
-                    let is_valid = match expected_sha256 {
-                        Some(expected) => hash.eq_ignore_ascii_case(expected),
-                        None => true,
-                    };
-
-                    if is_valid {
-                        if verbose {
-                            transcript.println(format!(
-                                "{}📦 Using cached payload: {}",
-                                bar_indent,
-                                dest.display()
-                            ));
-                            transcript.println(format!(
-                                "{}🔒 SHA-256 Verified: \x1b[32m{}\x1b[0m",
-                                bar_indent, hash
-                            ));
-                        } else {
-                            transcript.println(format!("{}📦 Using cached payload", bar_indent));
-                        }
-                        return Ok((dest, hash));
-                    } else {
-                        // Stale or corrupt cached payload: remove and redownload
-                        let _ = fs::remove_file(&dest);
-                    }
-                }
-            }
+    } else if let Some(hash) = try_reuse_cached_payload(&dest, expected_sha256) {
+        if verbose {
+            transcript.println(format!(
+                "{}📦 Using cached payload: {}",
+                bar_indent,
+                dest.display()
+            ));
+            transcript.println(format!(
+                "{}🔒 SHA-256 Verified: \x1b[32m{}\x1b[0m",
+                bar_indent, hash
+            ));
+        } else {
+            transcript.println(format!("{}📦 Using cached payload", bar_indent));
         }
+        return Ok((dest, hash));
     }
 
     if verbose {
@@ -3090,5 +3523,310 @@ mod tests {
         assert!(!wrapper.exists());
         assert!(fs::symlink_metadata(&dangling).is_err());
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn test_concurrent_downloads_bounded_to_three_preserves_order_and_isolates_errors() {
+        let in_flight = AtomicUsize::new(0);
+        let max_in_flight = AtomicUsize::new(0);
+        let mut results: Vec<Option<Result<usize, String>>> = vec![None; 5];
+
+        run_concurrent_download_workers(
+            5,
+            MAX_CONCURRENT_DOWNLOADS,
+            |task_idx, tx| {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                let _ = tx.send(DownloadEvent::Started { task_idx });
+                let sleep_ms = match task_idx {
+                    0 => 40,
+                    1 => 30,
+                    2 => 10,
+                    3 => 20,
+                    _ => 15,
+                };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                if task_idx == 3 {
+                    let _ = tx.send(DownloadEvent::Failed {
+                        task_idx,
+                        error: "simulated failure".to_string(),
+                    });
+                } else {
+                    let _ = tx.send(DownloadEvent::FinishedCached {
+                        task_idx,
+                        dest: PathBuf::from(format!("/tmp/pkg-{}", task_idx)),
+                        hash: format!("hash-{}", task_idx),
+                    });
+                }
+            },
+            |maybe_ev| match maybe_ev {
+                Some(DownloadEvent::FinishedCached { task_idx, .. }) => {
+                    results[task_idx] = Some(Ok(task_idx));
+                }
+                Some(DownloadEvent::Failed { task_idx, error }) => {
+                    results[task_idx] = Some(Err(error));
+                }
+                _ => {}
+            },
+        );
+
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(peak >= 2 && peak <= MAX_CONCURRENT_DOWNLOADS, "peak was {}", peak);
+
+        let mut ok_indices = Vec::new();
+        let mut failed_indices = Vec::new();
+        for (idx, outcome) in results.into_iter().enumerate() {
+            match outcome.expect("missing worker result") {
+                Ok(i) => ok_indices.push(i),
+                Err(_) => failed_indices.push(idx),
+            }
+        }
+        assert_eq!(ok_indices, vec![0, 1, 2, 4]);
+        assert_eq!(failed_indices, vec![3]);
+    }
+
+    fn make_sim_task(
+        name: &str,
+        local_ver: &str,
+        remote_ver: &str,
+        badge: &str,
+    ) -> BatchInstallTask {
+        BatchInstallTask {
+            name: name.to_string(),
+            local_version: Some(local_ver.to_string()),
+            remote_version: remote_ver.to_string(),
+            origin_badge: badge.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_concurrent_downloads_fewer_than_three_tasks() {
+        // 1 task through coordinator
+        let tasks_one = vec![make_sim_task("Zed", "1.31.0", "1.32.0", " [recipe: homebrew (verified)]")];
+        let in_flight_1 = AtomicUsize::new(0);
+        let peak_1 = AtomicUsize::new(0);
+        let mut tr1 = TreeTranscript::new();
+        let (ok1, err1) = download_tasks_concurrently_with(
+            &tasks_one,
+            true,
+            false,
+            false,
+            &mut tr1,
+            |task_idx, tx| {
+                let cur = in_flight_1.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_1.fetch_max(cur, Ordering::SeqCst);
+                let _ = tx.send(DownloadEvent::Started { task_idx });
+                let _ = tx.send(DownloadEvent::Progress {
+                    task_idx,
+                    downloaded_bytes: 5_000_000,
+                    total_bytes: Some(10_000_000),
+                });
+                std::thread::sleep(Duration::from_millis(15));
+                in_flight_1.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(DownloadEvent::FinishedDownload {
+                    task_idx,
+                    dest: PathBuf::from("/tmp/sim-zed.dmg"),
+                    hash: "hash-0".to_string(),
+                    downloaded_bytes: 10_000_000,
+                    total_bytes: Some(10_000_000),
+                    elapsed: Duration::from_millis(15),
+                });
+            },
+        );
+        assert_eq!(peak_1.load(Ordering::SeqCst), 1);
+        assert!(err1.is_empty());
+        assert_eq!(ok1.len(), 1);
+        assert_eq!(ok1[0].0.name, "Zed");
+        let text1: Vec<&str> = tr1
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                progress::TranscriptEntry::Text { line, .. } => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text1.iter().any(|l| l.contains("└─")));
+
+        // 2 tasks (< 3) where task 1 completes before task 0
+        let tasks_two = vec![
+            make_sim_task("Discord", "0.0.425", "0.0.427", " [recipe: homebrew (verified)]"),
+            make_sim_task("Zed", "1.31.0", "1.32.0", " [recipe: homebrew (verified)]"),
+        ];
+        let in_flight_2 = AtomicUsize::new(0);
+        let peak_2 = AtomicUsize::new(0);
+        let mut tr2 = TreeTranscript::new();
+        let (ok2, err2) = download_tasks_concurrently_with(
+            &tasks_two,
+            true,
+            false,
+            false,
+            &mut tr2,
+            |task_idx, tx| {
+                let cur = in_flight_2.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_2.fetch_max(cur, Ordering::SeqCst);
+                let _ = tx.send(DownloadEvent::Started { task_idx });
+                let total = if task_idx == 0 { 20_000_000 } else { 10_000_000 };
+                let _ = tx.send(DownloadEvent::Progress {
+                    task_idx,
+                    downloaded_bytes: 0,
+                    total_bytes: Some(total),
+                });
+                std::thread::sleep(Duration::from_millis(if task_idx == 0 { 45 } else { 10 }));
+                in_flight_2.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(DownloadEvent::FinishedDownload {
+                    task_idx,
+                    dest: PathBuf::from(format!("/tmp/sim-{}.dmg", task_idx)),
+                    hash: format!("hash-{}", task_idx),
+                    downloaded_bytes: total,
+                    total_bytes: Some(total),
+                    elapsed: Duration::from_millis(if task_idx == 0 { 45 } else { 10 }),
+                });
+            },
+        );
+        assert!(peak_2.load(Ordering::SeqCst) <= 2);
+        assert!(err2.is_empty());
+        assert_eq!(ok2.len(), 2);
+        assert_eq!(ok2[0].0.name, "Discord");
+        assert_eq!(ok2[1].0.name, "Zed");
+        let headers2: Vec<&str> = tr2
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                progress::TranscriptEntry::Text { line, .. }
+                    if line.contains("Discord") || line.contains("Zed") =>
+                {
+                    Some(line.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers2.len(), 2);
+        assert!(headers2[0].contains("├─") && headers2[0].contains("Zed"));
+        assert!(headers2[1].contains("└─") && headers2[1].contains("Discord"));
+    }
+
+    #[test]
+    #[ignore = "Interactive visual simulation for live terminal inspection (-- --ignored --nocapture)"]
+    fn test_visual_demo_ui_simulation() {
+        println!();
+
+        // Scene 1: rpm update Cyan progress bar
+        let sample_names = [
+            "Zed",
+            "Discord",
+            "Mozilla Thunderbird",
+            "Android Studio",
+            "GitHub Desktop",
+            "Spotify",
+            "Tor Browser",
+            "Obsidian",
+        ];
+        println!(
+            "\x1b[1;34m==>\x1b[0m \x1b[1mChecking {} installed package(s)...\x1b[0m",
+            sample_names.len()
+        );
+        let mut update_bar = progress::UpdateProgress::new(sample_names.len());
+        for (idx, name) in sample_names.iter().enumerate() {
+            update_bar.set_current(idx, name);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        update_bar.clear();
+        println!("\x1b[1;34m==>\x1b[0m 5 update(s) available (3 up to date).\n");
+
+        let stream_simulated = |task_idx: usize,
+                                total_mb: u64,
+                                steps: u64,
+                                step_delay_ms: u64,
+                                tx: &mpsc::Sender<DownloadEvent>| {
+            let total_bytes = total_mb * 1_048_576;
+            let start = Instant::now();
+            let _ = tx.send(DownloadEvent::Started { task_idx });
+            let _ = tx.send(DownloadEvent::Progress {
+                task_idx,
+                downloaded_bytes: 0,
+                total_bytes: Some(total_bytes),
+            });
+            for step in 1..=steps {
+                std::thread::sleep(Duration::from_millis(step_delay_ms));
+                let dl = (total_bytes * step) / steps;
+                let _ = tx.send(DownloadEvent::Progress {
+                    task_idx,
+                    downloaded_bytes: dl,
+                    total_bytes: Some(total_bytes),
+                });
+            }
+            let _ = tx.send(DownloadEvent::FinishedDownload {
+                task_idx,
+                dest: PathBuf::from(format!("/tmp/sim-{}.dmg", task_idx)),
+                hash: format!("sim-sha256-{}", task_idx),
+                downloaded_bytes: total_bytes,
+                total_bytes: Some(total_bytes),
+                elapsed: start.elapsed(),
+            });
+        };
+
+        // Scene 2: < 3 downloads (2 concurrent orange bars)
+        let two_tasks = vec![
+            make_sim_task("Discord", "0.0.425", "0.0.427", " \x1b[90m[recipe: homebrew (verified)]\x1b[0m"),
+            make_sim_task("Zed", "1.31.0", "1.32.0", " \x1b[90m[recipe: homebrew (verified)]\x1b[0m"),
+        ];
+        let mut tr_two = TreeTranscript::new();
+        tr_two.println("\x1b[1;34m==>\x1b[0m \x1b[1mDownloading 2 packages...\x1b[0m");
+        let (ok_two, err_two) = download_tasks_concurrently_with(
+            &two_tasks,
+            true,
+            false,
+            false,
+            &mut tr_two,
+            |task_idx, tx| {
+                if task_idx == 0 {
+                    stream_simulated(task_idx, 42, 22, 45, tx);
+                } else {
+                    stream_simulated(task_idx, 85, 32, 50, tx);
+                }
+            },
+        );
+        assert!(err_two.is_empty());
+        assert_eq!(ok_two.len(), 2);
+        println!();
+
+        // Scene 3: 5 packages (1 cached hit + 4 streamed at max 3 concurrent orange bars)
+        let five_tasks = vec![
+            make_sim_task("Android Studio", "2026.2.2", "2026.2.3", " \x1b[90m[recipe: homebrew (verified)]\x1b[0m"),
+            make_sim_task("GitHub Desktop", "3.7.2", "4.0.0", " \x1b[90m[recipe: homebrew (verified)]\x1b[0m"),
+            make_sim_task("Mozilla Thunderbird", "161.0", "162.0", " \x1b[90m[recipe: homebrew (verified)]\x1b[0m"),
+            make_sim_task("Spotify", "1.3.12", "1.3.13", " \x1b[90m[recipe: homebrew (verified)]\x1b[0m"),
+            make_sim_task("Tor Browser", "16.0.3", "16.0.4", " \x1b[90m[recipe: homebrew (verified)]\x1b[0m"),
+        ];
+        let mut tr_five = TreeTranscript::new();
+        tr_five.println("\x1b[1;34m==>\x1b[0m \x1b[1mDownloading 5 packages...\x1b[0m");
+        let (ok_five, err_five) = download_tasks_concurrently_with(
+            &five_tasks,
+            true,
+            false,
+            false,
+            &mut tr_five,
+            |task_idx, tx| match task_idx {
+                0 => {
+                    let _ = tx.send(DownloadEvent::FinishedCached {
+                        task_idx,
+                        dest: PathBuf::from("/tmp/sim-android-studio.dmg"),
+                        hash: "sim-cached-sha256".to_string(),
+                    });
+                }
+                1 => stream_simulated(task_idx, 120, 26, 45, tx),
+                2 => stream_simulated(task_idx, 145, 34, 50, tx),
+                3 => stream_simulated(task_idx, 96, 18, 45, tx),
+                _ => stream_simulated(task_idx, 110, 22, 45, tx),
+            },
+        );
+        assert!(err_five.is_empty());
+        assert_eq!(ok_five.len(), 5);
+        tr_five.println("  \x1b[38;2;90;90;90m│\x1b[0m");
+        tr_five.println("\x1b[1;34m==>\x1b[0m \x1b[1mInstalling 5 packages...\x1b[0m\n");
     }
 }

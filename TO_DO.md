@@ -11,10 +11,6 @@ This file tracks planned features, enhancements, and roadmap items for `rpm`. Wo
   - Support CLI-only Homebrew casks (`artifacts[].binary`, `command_wrapper` scripts) without requiring an `.app` bundle (such as `antigravity-cli`), exposing managed binaries/wrappers under `/opt/rpm/bin/`.
   - **Running-Process Guard on Migration**: Before migrating or replacing a CLI cask or GUI app whose binary/process is currently running, abort that package's migration with a clear notice telling the user it will not migrate while the process is running and to exit the process first before running `rpm migrate`.
 
-- [ ] **Concurrent Package Downloads**
-  - Download multiple packages simultaneously (with bounded concurrency) during `rpm upgrade` and multi-package/dependency installs so transfers are not bottlenecked by single-host upstream server speed limits.
-  - Support coordinated multi-bar progress rendering (`src/progress.rs`) while preserving single-pass SHA-256 verification and atomic `.part` staging promotion per download.
-
 - [ ] **Modernise `README.md` & Add Operation Demo GIF**
   - Restructure `README.md` to present core app functionality and CLI usage first.
   - Remove feature section bloat for a cleaner, more concise layout.

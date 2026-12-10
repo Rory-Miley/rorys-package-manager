@@ -84,7 +84,7 @@ cargo run -- <command>
 |---|---|
 | `rpm install [--app \| --tool] [--no-quarantine] <pkg>...` | Install one or more GUI apps or CLI tools by name, alias, or Homebrew token (`-c` for clean download, `--verified` or `--upstream` for Homebrew cask track override, `--no-quarantine` to strip Apple quarantine on Homebrew packages) |
 | `rpm update [-v]` | Check installed apps and tools against upstream releases, refresh the update cache, and notify if a newer `rpm` release is available |
-| `rpm upgrade [-v] [-c] [--no-quarantine]` | Download, verify SHA-256, and install pending updates for managed apps and tools |
+| `rpm upgrade [-v] [-c] [--no-quarantine]` | Download (up to 3 concurrently), verify SHA-256, and install pending updates for managed apps and tools |
 | `rpm list [-v]` | List locally installed packages grouped under `# Apps`, `# Tools`, and `# Dependencies` (`-v` for target paths, dependency edges, descriptions, and recipe origins) |
 | `rpm uninstall [--app \| --tool] <pkg>` | Safely remove a managed app from `/Applications` or a CLI tool from `/opt/rpm/` (auto-removes orphaned dependencies) |
 | `rpm cleanup [pkg] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
