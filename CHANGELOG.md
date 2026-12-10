@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.6.4] - 2026-12-10
+
+### Added & Fixed
+- **Native `balenaEtcher` Recipe (`recipes/rpm/app/balenaetcher.toml`)**:
+  - Added curated native recipe for `balenaEtcher` sourcing releases directly from GitHub (`balena-io/etcher`) with quarantine stripping enabled, replacing the removed `balenaetcher` Homebrew cask.
+- **Auto-Switch Removed Homebrew Casks to GitHub Releases on Migration (`src/migrate.rs`)**:
+  - When `rpm migrate` encounters a 404 from Homebrew's live Cask API and falls back to local Caskroom `.metadata`, automatically switches the generated recipe to `github_release` / `github_latest_release` whenever the cached download URL points to GitHub Releases, avoiding dead `homebrew_cask` recipes on future `rpm update` runs.
+
+---
+
 ## [0.6.3] - 2026-12-08
 
 ### Fixed

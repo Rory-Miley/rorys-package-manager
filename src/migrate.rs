@@ -972,6 +972,22 @@ pub fn migrate_cask_in_dirs(
     Ok(canonical_name)
 }
 
+pub(crate) fn select_migration_track(
+    requested_track: HomebrewTrack,
+    api_returned_404: bool,
+    download_url: &str,
+) -> HomebrewTrack {
+    if api_returned_404
+        && regex::Regex::new(r"^https://github\.com/[^/]+/[^/]+/releases")
+            .map(|re| re.is_match(download_url.trim()))
+            .unwrap_or(false)
+    {
+        HomebrewTrack::Upstream
+    } else {
+        requested_track
+    }
+}
+
 fn prompt_yes_no(prompt: &str) -> bool {
     print!("{}", prompt);
     let _ = std::io::stdout().flush();
@@ -1171,12 +1187,15 @@ fn run_homebrew_app_migration_inner(
                 .find(|r| r.package_type == PackageType::App && r.name == nat_name)
         });
 
-        let cask_info = if native_recipe.is_some() {
-            None
+        let (cask_info, api_returned_404) = if native_recipe.is_some() {
+            (None, false)
         } else {
             match network::try_fetch_homebrew_cask_info(&cask.token) {
-                Ok(Some(info)) => Some(info),
-                Ok(None) => load_local_cask_metadata(&cask.caskroom_path, &cask.token),
+                Ok(Some(info)) => (Some(info), false),
+                Ok(None) => (
+                    load_local_cask_metadata(&cask.caskroom_path, &cask.token),
+                    true,
+                ),
                 Err(e) => {
                     if verbose {
                         eprintln!(
@@ -1184,16 +1203,35 @@ fn run_homebrew_app_migration_inner(
                             cask.token, e
                         );
                     }
-                    load_local_cask_metadata(&cask.caskroom_path, &cask.token)
+                    (
+                        load_local_cask_metadata(&cask.caskroom_path, &cask.token),
+                        false,
+                    )
                 }
             }
         };
+
+        let cask_track = cask_info
+            .as_ref()
+            .map(|info| {
+                select_migration_track(effective_track, api_returned_404, &info.download_url)
+            })
+            .unwrap_or(effective_track);
+        if api_returned_404
+            && cask_track == HomebrewTrack::Upstream
+            && effective_track != HomebrewTrack::Upstream
+        {
+            println!(
+                "  \x1b[33mNotice:\x1b[0m '{}' was removed from Homebrew (404); switching recipe to GitHub releases upstream.",
+                cask.token
+            );
+        }
 
         match migrate_cask_in_dirs(
             cask,
             cask_info.as_ref(),
             native_recipe,
-            effective_track,
+            cask_track,
             &recipes_dir,
             &paths::tool_prefix_abs(),
             !paths::is_dev_mode(),
@@ -3406,5 +3444,41 @@ strategy = "github_latest_release"
             .unwrap()
             .installed_files
             .is_empty());
+    }
+
+    #[test]
+    fn test_select_migration_track_switches_dead_404_cask_to_github_upstream() {
+        let gh_url =
+            "https://github.com/balena-io/etcher/releases/download/v2.1.4/balenaEtcher-2.1.4-arm64.dmg";
+        let track = select_migration_track(HomebrewTrack::Default, true, gh_url);
+        assert_eq!(track, HomebrewTrack::Upstream);
+
+        let mut info = make_cask_info("balenaetcher", "Etcher", "balenaEtcher.app", "2.1.4");
+        info.download_url = gh_url.to_string();
+        let toml_str = cli::generate_cask_recipe_toml(&info, track, false);
+        let parsed: Recipe = toml::from_str(&toml_str).unwrap();
+        assert!(matches!(
+            parsed.source,
+            crate::recipe::SourceConfig::GithubRelease { ref locator, .. } if locator == "balena-io/etcher"
+        ));
+        assert!(matches!(
+            parsed.livecheck,
+            crate::recipe::LivecheckConfig::GithubLatestRelease
+        ));
+
+        // Live cask (not 404) preserves Default verified track
+        assert_eq!(
+            select_migration_track(HomebrewTrack::Default, false, gh_url),
+            HomebrewTrack::Default
+        );
+        // Dead 404 cask with non-GitHub URL preserves Default track
+        assert_eq!(
+            select_migration_track(
+                HomebrewTrack::Default,
+                true,
+                "https://example.com/downloads/app.dmg"
+            ),
+            HomebrewTrack::Default
+        );
     }
 }

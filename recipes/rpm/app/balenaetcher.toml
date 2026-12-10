@@ -1,0 +1,13 @@
+name = "balenaEtcher"
+aliases = ["balenaetcher", "etcher", "balena-etcher"]
+bundle_name = "balenaEtcher.app"
+homepage = "https://etcher.balena.io"
+description = "Flash OS images to SD cards and USB drives, safely and easily"
+quarantine_strip = true
+
+[source]
+type = "github_release"
+locator = "balena-io/etcher"
+
+[livecheck]
+strategy = "github_latest_release"

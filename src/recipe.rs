@@ -934,5 +934,21 @@ mod tests {
         let plain: Recipe = toml::from_str(without_bins).unwrap();
         assert!(plain.cli_binaries.is_empty());
     }
+
+    #[test]
+    fn test_parse_balenaetcher_recipe() {
+        let content = fs::read_to_string("recipes/rpm/app/balenaetcher.toml").unwrap();
+        let recipe: Recipe = toml::from_str(&content).unwrap();
+        assert_eq!(recipe.name, "balenaEtcher");
+        assert_eq!(recipe.bundle_name, "balenaEtcher.app");
+        assert!(recipe.quarantine_strip);
+        assert!(recipe.matches("etcher"));
+        assert!(recipe.matches("balenaetcher"));
+        assert!(matches!(
+            recipe.source,
+            SourceConfig::GithubRelease { ref locator, .. } if locator == "balena-io/etcher"
+        ));
+        assert!(matches!(recipe.livecheck, LivecheckConfig::GithubLatestRelease));
+    }
 }
 
