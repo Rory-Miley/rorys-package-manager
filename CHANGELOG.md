@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.9.3] - 2026-12-11
+
+### Fixed
+- **Flicker-Free Concurrent Download Progress Bars (`src/progress.rs`)**: Eliminated multi-download terminal flashing by rendering active download slots into a single atomic DEC 2026 synchronized-output frame (`\x1b[?2026h` … `\x1b[?2026l`) with in-place line overwrites (`\r...\x1b[K\n`, only emitting `\x1b[J` when the active region shrinks), removing the pre-render erase+flush gap, and caching `get_half_screen_max_columns()` per terminal width to avoid 20 Hz macOS CoreGraphics IPC overhead.
+
 ## [0.9.2] - 2026-12-10
 
 ### Fixed

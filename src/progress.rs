@@ -924,10 +924,44 @@ pub fn render_active_download_slots(
     lines
 }
 
+pub const SYNC_UPDATE_START: &str = "\x1b[?2026h";
+pub const SYNC_UPDATE_END: &str = "\x1b[?2026l";
+
+/// Builds a single atomic ANSI frame that updates the multi-download active region in place.
+pub fn build_active_slots_redraw_frame(
+    prev_rows: usize,
+    lines: &[String],
+    new_rows: usize,
+) -> String {
+    use std::fmt::Write as _;
+
+    let estimated_cap = SYNC_UPDATE_START.len()
+        + SYNC_UPDATE_END.len()
+        + 16
+        + lines.iter().map(|l| l.len() + 6).sum::<usize>();
+    let mut frame = String::with_capacity(estimated_cap);
+    frame.push_str(SYNC_UPDATE_START);
+    if prev_rows > 0 {
+        let _ = write!(frame, "\x1b[{}A", prev_rows);
+    }
+    for line in lines {
+        frame.push('\r');
+        frame.push_str(line);
+        frame.push_str("\x1b[K\n");
+    }
+    if new_rows < prev_rows {
+        frame.push_str("\x1b[J");
+    }
+    frame.push_str(SYNC_UPDATE_END);
+    frame
+}
+
 /// Manages the live multi-slot active download region below completed `TreeTranscript` entries.
 pub struct MultiDownloadDisplay {
     is_terminal: bool,
     prev_line_widths: Vec<usize>,
+    cached_term_width: Option<usize>,
+    cached_max_line_width: Option<usize>,
 }
 
 impl Default for MultiDownloadDisplay {
@@ -941,6 +975,8 @@ impl MultiDownloadDisplay {
         Self {
             is_terminal: io::stdout().is_terminal(),
             prev_line_widths: Vec::new(),
+            cached_term_width: None,
+            cached_max_line_width: None,
         }
     }
 
@@ -948,13 +984,27 @@ impl MultiDownloadDisplay {
         self.is_terminal
     }
 
+    fn max_line_width_for(&mut self, term_width: usize) -> usize {
+        if self.cached_term_width == Some(term_width) {
+            if let Some(max_w) = self.cached_max_line_width {
+                return max_w;
+            }
+        }
+        let max_w = get_half_screen_max_columns();
+        self.cached_term_width = Some(term_width);
+        self.cached_max_line_width = Some(max_w);
+        max_w
+    }
+
     pub fn clear_active_region(&mut self) {
         if !self.is_terminal || self.prev_line_widths.is_empty() {
             return;
         }
         let rows = count_physical_rows(&self.prev_line_widths, get_terminal_width());
-        print!("\x1b[{}A\r\x1b[J", rows);
-        let _ = io::stdout().flush();
+        let frame = format!("{}\x1b[{}A\r\x1b[J{}", SYNC_UPDATE_START, rows, SYNC_UPDATE_END);
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(frame.as_bytes());
+        let _ = out.flush();
         self.prev_line_widths.clear();
     }
 
@@ -962,22 +1012,33 @@ impl MultiDownloadDisplay {
         if !self.is_terminal {
             return;
         }
-        self.clear_active_region();
         if slots.is_empty() {
+            self.clear_active_region();
             return;
         }
         let term_width = get_terminal_width();
+        let max_line_width = self.max_line_width_for(term_width);
+        let prev_rows = if self.prev_line_widths.is_empty() {
+            0
+        } else {
+            count_physical_rows(&self.prev_line_widths, term_width)
+        };
         let lines = render_active_download_slots(
             slots,
             has_more_queued,
             term_width,
-            get_half_screen_max_columns(),
+            max_line_width,
         );
-        self.prev_line_widths = lines.iter().map(|l| visible_width(l)).collect();
-        for line in &lines {
-            print!("{}\n", line);
+        let new_line_widths: Vec<usize> = lines.iter().map(|l| visible_width(l)).collect();
+        let new_rows = count_physical_rows(&new_line_widths, term_width);
+        let frame = build_active_slots_redraw_frame(prev_rows, &lines, new_rows);
+
+        {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(frame.as_bytes());
+            let _ = out.flush();
         }
-        let _ = io::stdout().flush();
+        self.prev_line_widths = new_line_widths;
     }
 }
 
@@ -1842,6 +1903,56 @@ mod tests {
         assert_eq!(count_physical_rows(&[40, 60], 80), 2);
         assert_eq!(count_physical_rows(&[40, 60], 50), 3);
         assert_eq!(count_physical_rows(&[0], 80), 1);
+    }
+
+    #[test]
+    fn test_build_active_slots_redraw_frame_initial_render() {
+        let lines = vec!["line1".to_string(), "line2".to_string()];
+        let frame = build_active_slots_redraw_frame(0, &lines, 2);
+        assert!(frame.starts_with(SYNC_UPDATE_START));
+        assert!(frame.ends_with(SYNC_UPDATE_END));
+        assert!(!frame.contains("\x1b[0A"));
+        assert!(!frame.contains("\x1b[J"));
+        assert!(frame.contains("\rline1\x1b[K\n"));
+        assert!(frame.contains("\rline2\x1b[K\n"));
+    }
+
+    #[test]
+    fn test_build_active_slots_redraw_frame_steady_state_in_place() {
+        let lines: Vec<String> = (1..=6).map(|i| format!("line{}", i)).collect();
+        let frame = build_active_slots_redraw_frame(6, &lines, 6);
+        assert!(frame.starts_with(SYNC_UPDATE_START));
+        assert!(frame.ends_with(SYNC_UPDATE_END));
+        assert!(frame.contains(&format!("{}\x1b[6A", SYNC_UPDATE_START)));
+        assert!(!frame.contains("\x1b[J"));
+        for i in 1..=6 {
+            assert!(frame.contains(&format!("\rline{}\x1b[K\n", i)));
+        }
+    }
+
+    #[test]
+    fn test_build_active_slots_redraw_frame_shrink_clears_trailing_rows() {
+        let lines: Vec<String> = (1..=4).map(|i| format!("line{}", i)).collect();
+        let frame = build_active_slots_redraw_frame(6, &lines, 4);
+        assert!(frame.starts_with(SYNC_UPDATE_START));
+        assert!(frame.contains(&format!("{}\x1b[6A", SYNC_UPDATE_START)));
+        for i in 1..=4 {
+            assert!(frame.contains(&format!("\rline{}\x1b[K\n", i)));
+        }
+        assert!(frame.ends_with(&format!("\x1b[J{}", SYNC_UPDATE_END)));
+    }
+
+    #[test]
+    fn test_build_active_slots_redraw_frame_growth_no_erase_below() {
+        let lines: Vec<String> = (1..=6).map(|i| format!("line{}", i)).collect();
+        let frame = build_active_slots_redraw_frame(4, &lines, 6);
+        assert!(frame.starts_with(SYNC_UPDATE_START));
+        assert!(frame.ends_with(SYNC_UPDATE_END));
+        assert!(frame.contains(&format!("{}\x1b[4A", SYNC_UPDATE_START)));
+        assert!(!frame.contains("\x1b[J"));
+        for i in 1..=6 {
+            assert!(frame.contains(&format!("\rline{}\x1b[K\n", i)));
+        }
     }
 }
 
