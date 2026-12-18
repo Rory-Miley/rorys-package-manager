@@ -1,6 +1,6 @@
 [package]
 name = "rorys-package-manager"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2024"
 license = "BSD-2-Clause"
 
@@ -26,6 +26,7 @@ sha2 = "0.10"
 # Regular expressions for livecheck and asset matching
 regex = "1.10"
 terminal_size = "0.4.4"
+crossterm = "0.28"
 
 [dev-dependencies]
 tempfile = "3.10"

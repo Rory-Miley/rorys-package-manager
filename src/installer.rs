@@ -1869,6 +1869,15 @@ pub fn format_bytes(bytes: u64) -> String {
 
 /// Core cleanup logic operating on a given directory.
 fn cleanup_dir(dir: &Path, app_query: Option<&str>, verbose: bool) -> Result<(usize, u64), String> {
+    cleanup_dir_inner(dir, app_query, true, verbose)
+}
+
+fn cleanup_dir_inner(
+    dir: &Path,
+    app_query: Option<&str>,
+    print_files: bool,
+    verbose: bool,
+) -> Result<(usize, u64), String> {
     if !dir.exists() {
         return Ok((0, 0));
     }
@@ -1928,11 +1937,13 @@ fn cleanup_dir(dir: &Path, app_query: Option<&str>, verbose: bool) -> Result<(us
             Ok(()) => {
                 removed_count += 1;
                 total_bytes += size;
-                println!(
-                    "  \x1b[32m✓\x1b[0m Removed {} ({})",
-                    file_name,
-                    format_bytes(size)
-                );
+                if print_files {
+                    println!(
+                        "  \x1b[32m✓\x1b[0m Removed {} ({})",
+                        file_name,
+                        format_bytes(size)
+                    );
+                }
             }
             Err(e) => {
                 eprintln!("  \x1b[31m✗\x1b[0m Failed to remove {}: {}", file_name, e);
@@ -1941,6 +1952,35 @@ fn cleanup_dir(dir: &Path, app_query: Option<&str>, verbose: bool) -> Result<(us
     }
 
     Ok((removed_count, total_bytes))
+}
+
+fn auto_cleanup_dir(dir: &Path, verbose: bool) -> Result<(usize, u64), String> {
+    if !dir.exists() {
+        return Ok((0, 0));
+    }
+
+    if verbose {
+        println!(
+            "\x1b[1;34m==>\x1b[0m Auto-cleaning cached payloads in {}...",
+            dir.display()
+        );
+    }
+
+    let (removed_count, total_bytes) = cleanup_dir_inner(dir, None, verbose, verbose)?;
+    if removed_count > 0 {
+        println!(
+            "\x1b[1;34m==>\x1b[0m Auto-cleaned {} cached file(s), freed {}.",
+            removed_count,
+            format_bytes(total_bytes)
+        );
+    }
+
+    Ok((removed_count, total_bytes))
+}
+
+/// Automatically removes all cached staging payloads after an install or upgrade.
+pub fn auto_cleanup_staging(verbose: bool) -> Result<(usize, u64), String> {
+    auto_cleanup_dir(&staging_path(), verbose)
 }
 
 /// Removes cached payload archives and staging files.
@@ -3721,6 +3761,40 @@ mod tests {
         assert!(file_hidden.exists());
 
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_auto_cleanup_dir_states() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does_not_exist");
+        assert_eq!(auto_cleanup_dir(&missing, false).unwrap(), (0, 0));
+
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(auto_cleanup_dir(&empty, false).unwrap(), (0, 0));
+
+        let populated = tmp.path().join("populated");
+        fs::create_dir_all(populated.join("extract_tmp")).unwrap();
+        fs::File::create(populated.join("extract_tmp/inner.txt"))
+            .unwrap()
+            .write_all(b"temp")
+            .unwrap();
+        fs::File::create(populated.join("App-1.0.dmg"))
+            .unwrap()
+            .write_all(b"1234567")
+            .unwrap();
+        fs::File::create(populated.join(".keep"))
+            .unwrap()
+            .write_all(b"keep")
+            .unwrap();
+
+        let (count, bytes) = auto_cleanup_dir(&populated, false).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(bytes, 7);
+        assert!(!populated.join("App-1.0.dmg").exists());
+        assert!(!populated.join("extract_tmp").exists());
+        assert!(populated.join(".keep").exists());
     }
 
     #[test]

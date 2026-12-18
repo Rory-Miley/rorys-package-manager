@@ -88,7 +88,7 @@ cargo run -- <command>
 | `rpm list [-v]` | List locally installed packages in 2 columns per category (`# Apps`, `# Tools`, `# Fonts`, `# Dependencies`) showing names only by default (`-v` for versions, target paths, dependency edges, descriptions, and recipe origins) |
 | `rpm uninstall [--app \| --tool \| --font] <pkg>` | Safely remove a managed app from `/Applications`, a CLI tool from `/opt/rpm/`, or a font from `~/Library/Fonts` (auto-removes orphaned dependencies) |
 | `rpm cleanup [pkg] [-v]` | Remove cached download archives from staging to free disk space (alias: `rpm clean`) |
-| `rpm homebrew [-default \| -upstream \| -request]` | View or set the default verification track for Homebrew casks |
+| `rpm config [--show]` | Open an interactive TUI to configure auto-cleanup (install/upgrade), default Homebrew cask track, `--no-quarantine`, and `--verbose` (`--show` prints active settings) |
 | `rpm migrate [homebrew] [--apps \| --tools \| --fonts \| --all] [--dry-run] [-v]` | Interactively adopt existing Homebrew GUI apps (including suites), CLI tools, and/or fonts into `rpm` |
 | `rpm self-update [-v]` | Download, verify SHA-256, and atomically update `rpm` from GitHub Releases (Apple Silicon) and sync native recipes |
 | `rpm -v` / `rpm --version` | Show the installed `rpm` version |
@@ -116,8 +116,9 @@ rpm install some-app --no-quarantine
 rpm update
 rpm upgrade
 
-# Inspect installed packages, migrate from Homebrew, update rpm, and clean cached installers
+# Inspect installed packages, configure defaults, migrate from Homebrew, update rpm, and clean cached installers
 rpm list -v
+rpm config
 rpm migrate
 rpm migrate --tools --dry-run
 rpm migrate --fonts --dry-run

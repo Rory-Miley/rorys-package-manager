@@ -5,6 +5,7 @@
 
 use crate::cache::{self, CachedApp, UpdateCache};
 use crate::config;
+use crate::config_tui;
 use crate::formula;
 use crate::installer;
 use crate::local;
@@ -52,6 +53,20 @@ fn parse_quarantine_flag(args: &[String]) -> bool {
             "--no-quarantine" | "-no-quarantine" | "--strip-quarantine" | "-strip-quarantine"
         )
     })
+}
+
+fn has_verbose_flag(args: &[String], skip: usize) -> bool {
+    args.iter()
+        .skip(skip)
+        .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose")
+}
+
+fn resolve_verbose(args: &[String], skip: usize, default_verbose: bool) -> bool {
+    default_verbose || has_verbose_flag(args, skip)
+}
+
+fn resolve_no_quarantine(args: &[String], default_no_quarantine: bool) -> bool {
+    default_no_quarantine || parse_quarantine_flag(args)
 }
 
 fn parse_migrate_scope(args: &[String]) -> migrate::MigrateScope {
@@ -115,32 +130,32 @@ fn format_disambiguation_error(cmd_sub: &str, query: &str) -> String {
 /// Entry point from `main`. Returns a process exit code (0 = success).
 pub fn run(args: &[String]) -> i32 {
     let command = args.get(1).map(String::as_str).unwrap_or("help");
+    let cfg = config::Config::load_or_default();
 
     match command {
         "update" => {
-            let is_verbose = args
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
             cmd_update(is_verbose)
         }
         "upgrade" => {
-            let is_verbose = args
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
             let is_clean = args
                 .iter()
                 .any(|arg| arg == "-c" || arg == "--clean" || arg == "-clean");
-            let force_quarantine_strip = parse_quarantine_flag(args);
-            cmd_upgrade(is_verbose, is_clean, force_quarantine_strip)
+            let force_quarantine_strip = resolve_no_quarantine(args, cfg.defaults.no_quarantine);
+            cmd_upgrade(
+                is_verbose,
+                is_clean,
+                force_quarantine_strip,
+                cfg.cleanup.auto_cleanup_upgrade,
+            )
         }
         "install" => {
-            let is_verbose = args
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
             let is_clean = args
                 .iter()
                 .any(|arg| arg == "-c" || arg == "--clean" || arg == "-clean");
-            let force_quarantine_strip = parse_quarantine_flag(args);
+            let force_quarantine_strip = resolve_no_quarantine(args, cfg.defaults.no_quarantine);
             let type_filter = match parse_package_type_flag(args) {
                 Ok(t) => t,
                 Err(e) => {
@@ -180,6 +195,7 @@ pub fn run(args: &[String]) -> i32 {
                     track_override,
                     type_filter,
                     force_quarantine_strip,
+                    cfg.cleanup.auto_cleanup_install,
                 )
             }
         }
@@ -204,22 +220,21 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         "cleanup" | "clean" | "autoclean" => {
-            let is_verbose = args
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
             let app = args.iter().skip(2).find(|arg| !arg.starts_with('-'));
             cmd_cleanup(app.map(|s| s.as_str()), is_verbose)
         }
-        "homebrew" => cmd_homebrew(args),
+        "config" => {
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
+            cmd_config(args, is_verbose)
+        }
         "migrate" => {
-            let is_verbose = args
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
             let is_dry_run = args
                 .iter()
                 .any(|arg| arg == "--dry-run" || arg == "-dry-run");
             let scope = parse_migrate_scope(args);
-            let force_quarantine_strip = parse_quarantine_flag(args);
+            let force_quarantine_strip = resolve_no_quarantine(args, cfg.defaults.no_quarantine);
             let track_override = if args
                 .iter()
                 .any(|arg| arg == "--upstream" || arg == "-upstream")
@@ -270,22 +285,15 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         "list" | "-list" | "--list" => {
-            let is_verbose = args
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
             cmd_list(is_verbose)
         }
         "self-update" | "selfupdate" => {
-            let is_verbose = args
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 2, cfg.defaults.verbose);
             self_update::cmd_self_update(is_verbose)
         }
         "self" if args.get(2).map(String::as_str) == Some("update") => {
-            let is_verbose = args
-                .iter()
-                .skip(3)
-                .any(|arg| arg == "-v" || arg == "--verbose" || arg == "-verbose");
+            let is_verbose = resolve_verbose(args, 3, cfg.defaults.verbose);
             self_update::cmd_self_update(is_verbose)
         }
         "version" | "--version" | "-v" | "-V" => {
@@ -347,8 +355,7 @@ fn print_help() {
                          Safely remove a managed app, CLI tool, or font (auto-cleans unused deps)
   cleanup [pkg] [-v]     Remove cached downloads from staging (or for a specific package)
   list [-v]              List installed packages by category (use -v for versions and details)
-  homebrew [-default | -upstream | -request]
-                         View or set default download verification track for Homebrew casks
+  config [--show]        Open interactive configuration TUI (auto-cleanup, Homebrew track, default flags)
   migrate [homebrew] [--apps | --tools | --fonts | --all] [--dry-run] [-v] [--upstream | --verified]
                          Interactively adopt Homebrew GUI apps, CLI tools, and/or fonts into rpm
   self-update [-v]       Update rpm itself from GitHub Releases and sync native recipes
@@ -363,8 +370,7 @@ fn print_help() {
   {cmd} update -v
   {cmd} list
   {cmd} list -v
-  {cmd} homebrew
-  {cmd} homebrew -upstream
+  {cmd} config
   {cmd} install vlc
   {cmd} install jq
   {cmd} install --tool emacs
@@ -628,58 +634,36 @@ fn cmd_list(verbose: bool) -> i32 {
     0
 }
 
-/// `rpm homebrew [-default | -upstream | -request]` — view or configure default Homebrew download verification track.
-fn cmd_homebrew(args: &[String]) -> i32 {
-    let mut config = config::Config::load_or_default();
-    let track_arg = args.iter().skip(2).find(|arg| !arg.is_empty());
+/// `rpm config [--show]` — interactively configure `rpm` settings or print current settings.
+fn cmd_config(args: &[String], is_verbose: bool) -> i32 {
+    let extra: Vec<&str> = args
+        .iter()
+        .skip(2)
+        .filter(|arg| !matches!(arg.as_str(), "-v" | "--verbose" | "-verbose"))
+        .map(String::as_str)
+        .collect();
 
-    match track_arg {
-        Some(arg) => {
-            if let Some(track) = config::HomebrewTrack::parse(arg) {
-                config.homebrew.track = track;
-                if let Err(e) = config.save() {
-                    eprintln!("\x1b[31mFailed to save config: {}\x1b[0m", e);
-                    return 1;
-                }
-                println!(
-                    "\x1b[1;34m==>\x1b[0m Homebrew default track set to: \x1b[1;32m{}\x1b[0m",
-                    track.as_str()
-                );
-                0
-            } else {
-                eprintln!(
-                    "\x1b[31mInvalid track option '{}'.\x1b[0m Valid options: default (verified sha), upstream (zero-day), request (prompt on install)",
-                    arg
-                );
-                1
-            }
-        }
-        None => {
-            println!(
-                "\x1b[1;34m==>\x1b[0m Active Homebrew Track: \x1b[1;32m{}\x1b[0m",
-                config.homebrew.track.as_str()
-            );
-            println!("    Available tracks:");
-            println!(
-                "      • \x1b[1mdefault\x1b[0m  — Homebrew verified SHA-256 (maximum security)"
-            );
-            println!(
-                "      • \x1b[1mupstream\x1b[0m — Direct developer release (zero-day updates)"
-            );
-            println!(
-                "      • \x1b[1mrequest\x1b[0m  — Prompt interactively on each Homebrew cask install"
-            );
-            println!(
-                "\n    To change track: {} homebrew [-default | -upstream | -request]",
-                paths::runner_cmd()
-            );
+    match extra.as_slice() {
+        [] => config_tui::run_config_tui(is_verbose),
+        [flag] if matches!(*flag, "--show" | "-show" | "--list" | "-list") => {
+            let cfg = config::Config::load_or_default();
+            config_tui::print_config_summary(&cfg, is_verbose);
             0
+        }
+        _ => {
+            eprintln!("\x1b[31mUsage:\x1b[0m {} config [--show]", paths::runner_cmd());
+            1
         }
     }
 }
 
 /// `rpm upgrade` — read `local/cache.toml`, download + verify + install pending apps.
-fn cmd_upgrade(verbose: bool, clean: bool, force_quarantine_strip: bool) -> i32 {
+fn cmd_upgrade(
+    verbose: bool,
+    clean: bool,
+    force_quarantine_strip: bool,
+    auto_cleanup: bool,
+) -> i32 {
     match installer::upgrade_pending(verbose, clean, force_quarantine_strip) {
         Ok(0) => {
             println!(
@@ -688,7 +672,14 @@ fn cmd_upgrade(verbose: bool, clean: bool, force_quarantine_strip: bool) -> i32 
             );
             0
         }
-        Ok(_n) => 0,
+        Ok(_n) => {
+            if auto_cleanup {
+                if let Err(e) = installer::auto_cleanup_staging(verbose) {
+                    eprintln!("\x1b[33mWarning:\x1b[0m auto-cleanup failed: {}", e);
+                }
+            }
+            0
+        }
         Err(e) => {
             eprintln!("\x1b[31mupgrade failed:\x1b[0m {}", e);
             1
@@ -1209,6 +1200,7 @@ fn cmd_install(
     track_override: Option<config::HomebrewTrack>,
     type_filter: Option<PackageType>,
     force_quarantine_strip: bool,
+    auto_cleanup: bool,
 ) -> i32 {
     let mut recipes = match recipe::load_recipes() {
         Ok(r) => r,
@@ -1626,6 +1618,11 @@ fn cmd_install(
                     ) {
                         println!("\n{}", hint);
                     }
+                }
+            }
+            if auto_cleanup {
+                if let Err(e) = installer::auto_cleanup_staging(verbose) {
+                    eprintln!("\x1b[33mWarning:\x1b[0m auto-cleanup failed: {}", e);
                 }
             }
             0
@@ -2973,5 +2970,37 @@ cask = "font-0xproto-nerd-font"
         let four_lines = format_compact_list_output(&four_sections, 4, 120);
         assert!(four_lines.iter().any(|l| l.contains("Alpha") && l.contains("Charlie")));
         assert!(four_lines.iter().any(|l| l.contains("Bravo") && l.contains("Delta")));
+    }
+
+    #[test]
+    fn test_config_default_flag_resolution() {
+        let base = vec!["rpm".to_string(), "install".to_string(), "vlc".to_string()];
+        assert!(!resolve_verbose(&base, 2, false));
+        assert!(resolve_verbose(&base, 2, true));
+        assert!(!resolve_no_quarantine(&base, false));
+        assert!(resolve_no_quarantine(&base, true));
+
+        let with_flags = vec![
+            "rpm".to_string(),
+            "install".to_string(),
+            "-v".to_string(),
+            "--no-quarantine".to_string(),
+            "vlc".to_string(),
+        ];
+        assert!(resolve_verbose(&with_flags, 2, false));
+        assert!(resolve_no_quarantine(&with_flags, false));
+    }
+
+    #[test]
+    fn test_homebrew_command_removed_and_config_show_succeeds() {
+        let hb_args = vec!["rpm".to_string(), "homebrew".to_string()];
+        assert_eq!(run(&hb_args), 1);
+
+        let cfg_args = vec![
+            "rpm".to_string(),
+            "config".to_string(),
+            "--show".to_string(),
+        ];
+        assert_eq!(run(&cfg_args), 0);
     }
 }

@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ---
 
+## [0.9.4] - 2026-12-18
+
+### Added
+- **Interactive Configuration TUI (`rpm config`) (`src/config_tui.rs`, `src/config.rs`)**: Added an inline `crossterm`-powered configuration TUI (`rpm config`, plus non-interactive `rpm config --show`) to toggle automatic staging cleanup after `install` and `upgrade`, choose the default Homebrew cask track (`request`, `verified`, or `upstream`), and set default `--no-quarantine` and `--verbose` behavior.
+- **Automatic Staging Cleanup (`src/installer.rs`, `src/cli.rs`)**: Added `auto_cleanup_staging` to automatically clear cached staging archives after successful `rpm install` and/or `rpm upgrade` runs when enabled in `config.toml` (with minimalist default output and detailed file output under `-v`).
+
+### Changed
+- **Configurable Default Flags (`src/cli.rs`, `src/config.rs`)**: Wired `[defaults] no_quarantine` and `[defaults] verbose` from `config.toml` across CLI commands while preserving backwards compatibility with legacy `config.toml` files.
+
+### Removed
+- **`rpm homebrew` Command (`src/cli.rs`, `README.md`, `AGENTS.md`)**: Removed the standalone `rpm homebrew` command; default Homebrew cask track configuration is now managed inside `rpm config`.
+
 ## [0.9.3] - 2026-12-11
 
 ### Fixed

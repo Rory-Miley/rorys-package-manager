@@ -21,6 +21,30 @@ impl HomebrewTrack {
         }
     }
 
+    pub fn next(&self) -> Self {
+        match self {
+            Self::Request => Self::Default,
+            Self::Default => Self::Upstream,
+            Self::Upstream => Self::Request,
+        }
+    }
+
+    pub fn prev(&self) -> Self {
+        match self {
+            Self::Request => Self::Upstream,
+            Self::Default => Self::Request,
+            Self::Upstream => Self::Default,
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Request => "request (prompt each time)",
+            Self::Default => "verified (Homebrew SHA-256)",
+            Self::Upstream => "upstream (direct developer release)",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         let clean = s.trim().trim_start_matches('-').trim_start_matches('-');
         match clean.to_ascii_lowercase().as_str() {
@@ -38,7 +62,7 @@ impl std::fmt::Display for HomebrewTrack {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomebrewConfig {
     #[serde(default = "default_track")]
     pub track: HomebrewTrack,
@@ -56,10 +80,30 @@ impl Default for HomebrewConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupConfig {
+    #[serde(default)]
+    pub auto_cleanup_install: bool,
+    #[serde(default)]
+    pub auto_cleanup_upgrade: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultsConfig {
+    #[serde(default)]
+    pub no_quarantine: bool,
+    #[serde(default)]
+    pub verbose: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub homebrew: HomebrewConfig,
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
+    #[serde(default)]
+    pub defaults: DefaultsConfig,
 }
 
 impl Config {
@@ -123,11 +167,41 @@ mod tests {
 
         let mut config = Config::default();
         assert_eq!(config.homebrew.track, HomebrewTrack::Request);
+        assert!(!config.cleanup.auto_cleanup_install);
+        assert!(!config.cleanup.auto_cleanup_upgrade);
+        assert!(!config.defaults.no_quarantine);
+        assert!(!config.defaults.verbose);
 
         config.homebrew.track = HomebrewTrack::Upstream;
+        config.cleanup.auto_cleanup_install = true;
+        config.cleanup.auto_cleanup_upgrade = true;
+        config.defaults.no_quarantine = true;
+        config.defaults.verbose = true;
         config.save_to_path(path).unwrap();
 
         let loaded = Config::load_from_path(path).unwrap();
-        assert_eq!(loaded.homebrew.track, HomebrewTrack::Upstream);
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn test_legacy_config_compatibility() {
+        let legacy = "[homebrew]\ntrack = \"upstream\"\n";
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.homebrew.track, HomebrewTrack::Upstream);
+        assert!(!parsed.cleanup.auto_cleanup_install);
+        assert!(!parsed.cleanup.auto_cleanup_upgrade);
+        assert!(!parsed.defaults.no_quarantine);
+        assert!(!parsed.defaults.verbose);
+    }
+
+    #[test]
+    fn test_homebrew_track_cycle() {
+        assert_eq!(HomebrewTrack::Request.next(), HomebrewTrack::Default);
+        assert_eq!(HomebrewTrack::Default.next(), HomebrewTrack::Upstream);
+        assert_eq!(HomebrewTrack::Upstream.next(), HomebrewTrack::Request);
+
+        assert_eq!(HomebrewTrack::Request.prev(), HomebrewTrack::Upstream);
+        assert_eq!(HomebrewTrack::Upstream.prev(), HomebrewTrack::Default);
+        assert_eq!(HomebrewTrack::Default.prev(), HomebrewTrack::Request);
     }
 }

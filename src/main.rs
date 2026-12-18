@@ -1,6 +1,7 @@
 mod cache;
 mod cli;
 pub mod config;
+pub mod config_tui;
 pub mod formula;
 mod installer;
 mod local;

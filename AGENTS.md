@@ -95,7 +95,7 @@ A macOS CLI package manager (`rpm`) for **unsigned** and custom macOS apps: chec
 | `rpm uninstall <app>` | Safely remove a **managed** app from `/Applications`, remove auto-generated Homebrew recipe (`recipes/homebrew/cask/<cask>.toml`), and clear `managed` in cache |
 | `rpm cleanup [app] [-v]` | Remove cached download payloads from `local/staging/` to free disk space or clean specific apps (alias: `rpm clean`) |
 | `rpm list [-v]` | List locally installed packages and their versions (`-v` or `-verbose` for full bundle details, descriptions, and origin badges `[recipe: rpm]`, `[recipe: homebrew (verified)]`, `[recipe: homebrew (upstream)]`) |
-| `rpm homebrew [-default \| -upstream \| -request]` | View or set default download verification track for Homebrew casks (`default` = Homebrew verified SHA-256, `upstream` = direct developer release, `request` = prompt every time) |
+| `rpm config [--show]` | Open interactive configuration TUI to manage auto-cleanup after install/upgrade, default Homebrew cask track (`default`/`verified`, `upstream`, `request`), default `--no-quarantine`, and default `--verbose` (`--show` prints active settings) |
 | `rpm self-update [-v]` | Check upstream release of `rpm`, download binary, verify SHA-256, atomically swap binary in `/opt/rpm/bin/rpm`, and sync recipes |
 | `rpm help` | Show usage, available commands, and tracked packages |
 
@@ -175,7 +175,8 @@ regex = "(?P<version>[0-9]+(\\.[0-9]+)+)"
 - **`src/network.rs`**: Single-pass streaming download with SHA-256 verification and atomic `.part` promotion; livecheck resolvers (GitHub, Codeberg, Chromium Dash, Homebrew Cask API).
 - **`src/progress.rs`**: Dynamic terminal progress bar (`█░`) with EMA speed, remaining ETA, and terminal resize scaling.
 - **`src/local.rs`**: Bundle inspection (`Info.plist`), extended attribute version stamping (`user.rpm.version`), process detection (`pgrep`), quarantine removal (`xattr`), and system registration (`lsregister`, `mdimport`, `touch`).
-- **`src/installer.rs`**: Archive extractors (DMG, ZIP, TAR), cached staging payload reuse, staging cleanup (`cleanup_staging`), compatibility checker (`check_conflicting_apps`), and atomic bundle swap protocol.
+- **`src/installer.rs`**: Archive extractors (DMG, ZIP, TAR), cached staging payload reuse, staging cleanup (`cleanup_staging`, `auto_cleanup_staging`), compatibility checker (`check_conflicting_apps`), and atomic bundle swap protocol.
 - **`src/cache.rs`**: State persistence in `local/cache.toml` (or `~/.rpm/cache.toml`).
-- **`src/config.rs`**: User preferences in `local/config.toml` (or `~/.rpm/config.toml`), managing `[homebrew] track`.
+- **`src/config.rs`**: User preferences in `local/config.toml` (or `~/.rpm/config.toml`), managing `[homebrew] track`, `[cleanup] auto_cleanup_install`/`auto_cleanup_upgrade`, and `[defaults] no_quarantine`/`verbose`.
+- **`src/config_tui.rs`**: Interactive `crossterm` inline configuration TUI (`rpm config`) and non-interactive summary output (`--show`).
 - **`src/cli.rs` + `src/main.rs`**: CLI command dispatch, interactive track prompting, and argument handling.
